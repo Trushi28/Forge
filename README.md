@@ -39,12 +39,14 @@ make plugins         # builds the example .so plugins
 | `Ctrl+B` | Git blame |
 | `Ctrl+G` | Guild panel |
 | `Ctrl+D` | Duplicate line |
-| `Ctrl+U` / `Ctrl+W` | Delete to line start / delete word |
+| `Ctrl+U` / `Ctrl+W` | Delete to line start / delete word (`Ctrl+W` focuses the other pane when split) |
+| `Ctrl+\\` | Toggle vertical split |
 | `Ctrl+A` / `Ctrl+E` | Line start / end |
 | `Ctrl+←` / `Ctrl+→` | Word jump |
-| `Shift+arrows` | Select (`Ctrl+C` copies via `xclip` or `xsel`) |
+| `Shift+arrows` | Select (`Ctrl+C` copies selection, `Ctrl+V` pastes) |
 | `Alt+click`, `Ctrl+Alt+↑/↓` | Add cursor (`Esc` clears) |
 | `Ctrl+PgUp` / `Ctrl+PgDn` | Switch buffers |
+| Optional modal mode (`[editor].modal = true`) | `i` insert, `Esc` normal, `h/j/k/l` move, `w/b` word jump, `x` delete, `u` undo, `v` select, `y` copy selection, `d` delete selection, `o` open line below |
 
 ## Configuration
 
@@ -55,6 +57,7 @@ make plugins         # builds the example .so plugins
 tab_width  = 4
 use_spaces = true
 scrolloff  = 8
+modal      = false        # enable the basic normal/insert/visual modes
 theme      = "catppuccin"   # catppuccin | dracula | tokyo_night | gruvbox | solarized | light
 
 [lsp]
@@ -62,6 +65,13 @@ auto_detect = true
 
 [git]
 timeline = true
+
+[ui.slots.statusbar]
+widgets = ["filename", "git_branch", "lsp_status", "cursor_pos", "theme", "encoding", "line_count"]
+
+[ui.slots.bottombar]
+visible = true
+widgets = ["git_timeline"]
 
 [hooks]
 on_save = "clang-format -i $FILE"   # runs via sh; $FILE is quoted for you
@@ -81,20 +91,20 @@ Everything below is off by default except hooks, which you write yourself.
 |---|---|---|
 | Shell hooks (`[hooks]`) | `sh -c`, as you | set a command |
 | ForgeScript (`~/.config/forge/scripts/*.fs`) | in-editor VM | drop a file in; `run` needs `[scripts] allow_shell = true` |
-| Worker plugins (`~/.config/forge/plugins/*.forge-plugin`) | separate process | `[plugins] allow_workers = true` |
+| Worker plugins (`~/.config/forge/plugins/*.forge-plugin`) | Bubblewrap namespace with restricted filesystem, no network, and resource limits | `[plugins] allow_workers = true`; requires `bwrap` and working user/network namespaces |
 | Native `.so` plugins | **inside the editor, full privileges** | `[plugins] allow_legacy_native = true` |
 
-None of these are sandboxed. Workers can't crash the editor, but they run with your permissions.
+Worker loading fails closed if Bubblewrap cannot create the sandbox. The worker can read its executable, system runtime files, and `/etc`; `/tmp` is its only writable path. It cannot read the host project or home directory, even though events include the file path. Shell hooks and opt-in native plugins are not sandboxed and run with your account's permissions. Bubblewrap reduces worker access but is not a substitute for an independent security audit.
 
 **ForgeScript**
 
 ```
-on save {
-    notify "saved"
+on keypress Ctrl+X {
+    wrap selection with "**" and "**"
 }
 ```
 
-(`wrap selection with ...` parses but is not implemented yet.)
+Key bindings run when a selection is active; a matching script consumes the key. `run` remains disabled unless `[scripts] allow_shell = true`.
 
 **Worker plugins** speak one JSON object per line over stdin/stdout:
 
@@ -129,14 +139,15 @@ color  = "cyan"
 Run a broker with `forge-net --rendezvous-server 127.0.0.1:8765` behind a TLS proxy. Forge does not host a broker or TURN server.
 
 The protocol has not been independently audited. Don't use Guild for sensitive data.
+See [SECURITY.md](SECURITY.md) for the current trust model, hardening notes, and remaining review work.
 
 ## Known limitations
 
-- Unicode: codepoint input, cell-width rendering, and LSP UTF-16 columns work; grapheme-cluster editing doesn't.
-- Syntax highlighting is a generic tokenizer (C/Rust/Go/JS-style keywords), not per-language grammars.
-- Clipboard is copy-only; paste with your terminal.
-- No split panes, no modal editing.
-- Layout slots exist, but config-driven widget layout is only partly implemented.
+- Unicode editing uses grapheme boundaries for cursor movement and deletion. Full UAX #29 behavior and Unicode word classes use optional utf8proc; the built-in fallback covers common combining marks, emoji ZWJ sequences, regional-indicator flags, and broad non-ASCII word ranges. Terminal font widths can still differ from Forge's estimate.
+- Syntax highlighting selects token lists and comment rules for C/C++, Rust, Python, JavaScript/TypeScript, Go, shell, JSON, and TOML, with a generic fallback. Python triple-quoted strings and JavaScript template literals carry across lines. It is still a tokenizer, not a grammar parser; nested syntax, template interpolation, and language-specific edge cases are not fully parsed.
+- Clipboard uses `wl-clipboard`, `xclip`, or `xsel`; paste is capped at 8 MiB and inserts at all active cursors. Replacing a visual selection is single-cursor only. Large pastes are refused during Guild co-editing to avoid silently diverging peers.
+- Split view supports two buffers side by side. Open another tab, toggle with `Ctrl+\\`, switch focus with `Ctrl+W`, and use `Ctrl+PgUp` / `Ctrl+PgDn` to change the focused pane's buffer. Both panes can also show the same buffer. Optional modal editing provides basic normal, insert, and visual selection modes; it is not a full Vim implementation.
+- Status bar fields can be reordered or hidden with `[ui.slots.statusbar].widgets`; supported fields are `filename`, `git_branch`, `lsp_status`, `cursor_pos`, `theme`, `encoding`, and `line_count`. `mode_indicator` remains on the left beside the status message. The bottom bar visibility can be configured; arbitrary widget layouts are not implemented.
 
 ## Development
 

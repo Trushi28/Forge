@@ -19,6 +19,7 @@ void config_default(ForgeConfig *cfg) {
     cfg->use_spaces        = true;
     cfg->show_line_numbers = true;
     cfg->mouse_enabled     = true;
+    cfg->modal_editing     = false;
     cfg->scrolloff         = 8;
     strncpy(cfg->theme_name, "catppuccin", sizeof(cfg->theme_name) - 1);
 
@@ -64,15 +65,19 @@ void config_default(ForgeConfig *cfg) {
     strcpy(cfg->gutter_widgets[1], "git_diff_gutter");
     strcpy(cfg->gutter_widgets[2], "diagnostics_gutter");
 
-    cfg->statusbar_widget_count = 5;
+    cfg->statusbar_widget_count = 8;
     strcpy(cfg->statusbar_widgets[0], "mode_indicator");
     strcpy(cfg->statusbar_widgets[1], "filename");
     strcpy(cfg->statusbar_widgets[2], "git_branch");
     strcpy(cfg->statusbar_widgets[3], "lsp_status");
     strcpy(cfg->statusbar_widgets[4], "cursor_pos");
+    strcpy(cfg->statusbar_widgets[5], "theme");
+    strcpy(cfg->statusbar_widgets[6], "encoding");
+    strcpy(cfg->statusbar_widgets[7], "line_count");
 
     cfg->bottombar_widget_count = 1;
     strcpy(cfg->bottombar_widgets[0], "git_timeline");
+    cfg->bottombar_visible = true;
 
     cfg->topbar_widget_count = 0;
     cfg->topbar_visible = false;
@@ -163,6 +168,8 @@ static void apply_setting(ForgeConfig *cfg, const char *section,
             cfg->show_line_numbers = parse_bool(val);
         else if (strcmp(key, "mouse") == 0)
             cfg->mouse_enabled = parse_bool(val);
+        else if (strcmp(key, "modal") == 0)
+            cfg->modal_editing = parse_bool(val);
         else if (strcmp(key, "scrolloff") == 0)
             cfg->scrolloff = atoi(val);
         else if (strcmp(key, "theme") == 0)
@@ -269,7 +276,7 @@ static void apply_setting(ForgeConfig *cfg, const char *section,
         if (strcmp(key, "widgets") == 0)
             cfg->bottombar_widget_count = parse_string_array(val, cfg->bottombar_widgets, 8);
         else if (strcmp(key, "visible") == 0)
-            cfg->git_timeline = parse_bool(val);
+            cfg->bottombar_visible = parse_bool(val);
     }
     /* [ui.slots.right_panel] */
     else if (strcmp(section, "ui.slots.right_panel") == 0) {

@@ -41,6 +41,8 @@ struct ForgeWidget {
 
 typedef struct RenderState {
     int   width, height;
+    int   viewport_col;      /* zero-based terminal column of this view */
+    bool  clear_terminal;    /* full-screen clear on redraw */
     int   scroll_row;
     int   scroll_col;
     bool  full_redraw;       /* force full repaint on next frame  */
@@ -96,6 +98,9 @@ typedef struct RenderState {
 
     /* References panel */
     bool refs_panel_visible;
+    bool modal_editing;
+    bool insert_mode;
+    bool visual_mode;
 } RenderState;
 
 void ui_register_builtins(UIRegistry *ui);

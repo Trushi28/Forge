@@ -412,7 +412,10 @@ static void vm_exec(ForgeScriptVM *vm, FSScript *sc, int start, int len) {
                 /* Pop suffix, then prefix */
                 if (sc->sp >= 2) {
                     sc->sp -= 2;
-                    /* TODO: implement selection wrapping via editor API */
+                    if (vm->wrap_selection && vm->current_selection[0])
+                        vm->wrap_selection(vm->wrap_selection_ctx,
+                                           sc->stack[sc->sp],
+                                           sc->stack[sc->sp + 1]);
                 }
                 break;
 
@@ -499,6 +502,14 @@ void fs_vm_init(ForgeScriptVM *vm) {
 
 void fs_vm_set_shell_enabled(ForgeScriptVM *vm, bool enabled) {
     if (vm) vm->allow_shell = enabled;
+}
+
+void fs_vm_set_wrap_callback(ForgeScriptVM *vm,
+                             void (*callback)(void *, const char *, const char *),
+                             void *ctx) {
+    if (!vm) return;
+    vm->wrap_selection = callback;
+    vm->wrap_selection_ctx = ctx;
 }
 
 void fs_vm_free(ForgeScriptVM *vm) {
@@ -660,8 +671,9 @@ void fs_vm_fire_event(ForgeScriptVM *vm, FSEventType event,
     }
 }
 
-void fs_vm_fire_keypress(ForgeScriptVM *vm, const char *key_combo) {
-    if (!vm || !vm->initialized || !key_combo) return;
+bool fs_vm_fire_keypress(ForgeScriptVM *vm, const char *key_combo) {
+    if (!vm || !vm->initialized || !key_combo) return false;
+    bool handled = false;
 
     for (int i = 0; i < vm->script_count; i++) {
         FSScript *sc = &vm->scripts[i];
@@ -673,7 +685,9 @@ void fs_vm_fire_keypress(ForgeScriptVM *vm, const char *key_combo) {
                 vm_exec(vm, sc, sc->handlers[j].code_start,
                         sc->handlers[j].code_len);
                 vm->executed_handlers++;
+                handled = true;
             }
         }
     }
+    return handled;
 }

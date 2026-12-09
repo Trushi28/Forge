@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -74,10 +75,13 @@ pub struct Invite {
 pub struct CryptoSession {
     tx: XChaCha20Poly1305,
     rx: XChaCha20Poly1305,
+    tx_sequence: u64,
+    rx_sequence: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncryptedFrame {
+    pub sequence: u64,
     pub nonce_b64: String,
     pub body_b64: String,
 }
@@ -86,19 +90,23 @@ impl Identity {
     pub fn load_or_create(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join(IDENTITY_FILE);
-        if let Ok(bytes) = fs::read(&path) {
-            let parsed: IdentityFile = serde_json::from_slice(&bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let secret_bytes = STANDARD
-                .decode(parsed.secret_b64)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let secret_bytes: [u8; 32] = secret_bytes
-                .try_into()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad identity key"))?;
-            let secret = StaticSecret::from(secret_bytes);
-            let public = PublicKey::from(&secret);
-            restrict_file_permissions(&path);
-            return Ok(Self { secret, public });
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let parsed: IdentityFile = serde_json::from_slice(&bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let secret_bytes = STANDARD
+                    .decode(parsed.secret_b64)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let secret_bytes: [u8; 32] = secret_bytes
+                    .try_into()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad identity key"))?;
+                let secret = StaticSecret::from(secret_bytes);
+                let public = PublicKey::from(&secret);
+                restrict_file_permissions(&path);
+                return Ok(Self { secret, public });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
 
         let secret = StaticSecret::random_from_rng(OsRng);
@@ -106,11 +114,24 @@ impl Identity {
         let saved = IdentityFile {
             secret_b64: STANDARD.encode(secret.to_bytes()),
         };
-        fs::write(
-            &path,
-            serde_json::to_vec_pretty(&saved)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-        )?;
+        let bytes = serde_json::to_vec_pretty(&saved)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Self::load_or_create(dir);
+            }
+            Err(error) => return Err(error),
+        };
+        file.write_all(&bytes)?;
+        file.sync_all()?;
         restrict_file_permissions(&path);
         Ok(Self { secret, public })
     }
@@ -126,6 +147,9 @@ impl Identity {
     pub fn session(&self, remote_public_b64: &str) -> Result<CryptoSession, String> {
         let remote_public = decode_public_key(remote_public_b64)?;
         let shared = self.secret.diffie_hellman(&remote_public);
+        if shared.as_bytes().iter().all(|byte| *byte == 0) {
+            return Err("invalid X25519 public key".to_string());
+        }
 
         let local = self.public.as_bytes();
         let remote = remote_public.as_bytes();
@@ -153,6 +177,8 @@ impl Identity {
         Ok(CryptoSession {
             tx: XChaCha20Poly1305::new(Key::from_slice(tx_key)),
             rx: XChaCha20Poly1305::new(Key::from_slice(rx_key)),
+            tx_sequence: 0,
+            rx_sequence: 0,
         })
     }
 
@@ -214,6 +240,8 @@ impl Identity {
         Ok(CryptoSession {
             tx: XChaCha20Poly1305::new(Key::from_slice(tx_key)),
             rx: XChaCha20Poly1305::new(Key::from_slice(rx_key)),
+            tx_sequence: 0,
+            rx_sequence: 0,
         })
     }
 
@@ -362,17 +390,28 @@ impl CryptoSession {
         // nonce. XChaCha20's large nonce makes random generation appropriate.
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut nonce);
+        let sequence = self.tx_sequence;
+        let next_sequence = self.tx_sequence.checked_add(1)
+            .ok_or_else(|| "session send sequence exhausted".to_string())?;
+        let aad = sequence.to_be_bytes();
         let body = self
             .tx
-            .encrypt(XNonce::from_slice(&nonce), plaintext)
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
             .map_err(|_| "encryption failed".to_string())?;
+        self.tx_sequence = next_sequence;
         Ok(EncryptedFrame {
+            sequence,
             nonce_b64: STANDARD.encode(nonce),
             body_b64: STANDARD.encode(body),
         })
     }
 
-    pub fn decrypt(&self, frame: &EncryptedFrame) -> Result<Vec<u8>, String> {
+    pub fn decrypt(&mut self, frame: &EncryptedFrame) -> Result<Vec<u8>, String> {
+        if frame.sequence != self.rx_sequence {
+            return Err("unexpected or replayed frame sequence".to_string());
+        }
+        let next_sequence = self.rx_sequence.checked_add(1)
+            .ok_or_else(|| "session receive sequence exhausted".to_string())?;
         let nonce = STANDARD
             .decode(&frame.nonce_b64)
             .map_err(|e| e.to_string())?;
@@ -382,9 +421,12 @@ impl CryptoSession {
         let body = STANDARD
             .decode(&frame.body_b64)
             .map_err(|e| e.to_string())?;
-        self.rx
-            .decrypt(XNonce::from_slice(&nonce), body.as_ref())
-            .map_err(|_| "decryption failed".to_string())
+        let aad = frame.sequence.to_be_bytes();
+        let plaintext = self.rx
+            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &body, aad: &aad })
+            .map_err(|_| "decryption failed".to_string())?;
+        self.rx_sequence = next_sequence;
+        Ok(plaintext)
     }
 }
 
@@ -431,6 +473,33 @@ mod tests {
         let secret = StaticSecret::from([seed; 32]);
         let public = PublicKey::from(&secret);
         STANDARD.encode(public.as_bytes())
+    }
+
+    #[test]
+    fn identity_file_is_created_with_private_permissions() {
+        let dir = test_dir();
+        let identity = Identity::load_or_create(&dir).unwrap();
+        let loaded = Identity::load_or_create(&dir).unwrap();
+        assert_eq!(identity.fingerprint(), loaded.fingerprint());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(IDENTITY_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(identity);
+        drop(loaded);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_rejects_low_order_identity_key() {
+        let dir = test_dir();
+        let identity = Identity::load_or_create(&dir).unwrap();
+        let low_order_key = STANDARD.encode([0u8; 32]);
+        assert!(identity.session(&low_order_key).is_err());
+        drop(identity);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -518,9 +587,27 @@ mod tests {
         let (a_eph, a_pub) = Identity::new_ephemeral();
         let (b_eph, b_pub) = Identity::new_ephemeral();
         let mut a_session = a.session_with_ephemeral(&b.public_key_b64(), &a_eph, &b_pub).unwrap();
-        let b_session = b.session_with_ephemeral(&a.public_key_b64(), &b_eph, &a_pub).unwrap();
+        let mut b_session = b.session_with_ephemeral(&a.public_key_b64(), &b_eph, &a_pub).unwrap();
 
         let frame = a_session.encrypt(b"forward secret").unwrap();
         assert_eq!(b_session.decrypt(&frame).unwrap(), b"forward secret");
+    }
+
+    #[test]
+    fn encrypted_frames_reject_replay_and_out_of_order_sequences() {
+        let a_secret = StaticSecret::from([31; 32]);
+        let a = Identity { public: PublicKey::from(&a_secret), secret: a_secret };
+        let b_secret = StaticSecret::from([32; 32]);
+        let b = Identity { public: PublicKey::from(&b_secret), secret: b_secret };
+        let (a_eph, a_pub) = Identity::new_ephemeral();
+        let (b_eph, b_pub) = Identity::new_ephemeral();
+        let mut a_session = a.session_with_ephemeral(&b.public_key_b64(), &a_eph, &b_pub).unwrap();
+        let mut b_session = b.session_with_ephemeral(&a.public_key_b64(), &b_eph, &a_pub).unwrap();
+        let first = a_session.encrypt(b"first").unwrap();
+        let second = a_session.encrypt(b"second").unwrap();
+        assert!(b_session.decrypt(&second).is_err());
+        assert_eq!(b_session.decrypt(&first).unwrap(), b"first");
+        assert!(b_session.decrypt(&first).is_err());
+        assert_eq!(b_session.decrypt(&second).unwrap(), b"second");
     }
 }

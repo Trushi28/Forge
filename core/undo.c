@@ -9,6 +9,7 @@ static void free_node(UndoEntry *e) {
         free_node(e->children[i]);
     }
     free(e->text);
+    free(e->replacement);
     free(e);
 }
 
@@ -68,6 +69,22 @@ void undo_record(UndoStack *u, UndoType type, size_t pos,
     u->current->children[u->current->child_count++] = e;
     u->current->most_recent_child = e;
     u->current = e;
+}
+
+void undo_record_replace(UndoStack *u, size_t pos,
+                         const char *old_text, size_t old_len,
+                         const char *new_text, size_t new_len,
+                         int cx, int cy) {
+    if (!u || !u->current || (!old_text && old_len) || (!new_text && new_len))
+        return;
+    char *replacement = malloc(new_len + 1);
+    if (!replacement) return;
+    if (new_len) memcpy(replacement, new_text, new_len);
+    replacement[new_len] = '\0';
+    undo_record(u, UNDO_REPLACE, pos, old_text ? old_text : "", old_len, cx, cy);
+    UndoEntry *entry = u->current;
+    entry->replacement = replacement;
+    entry->replacement_len = new_len;
 }
 
 bool undo_try_merge(UndoStack *u, UndoType type, size_t pos,

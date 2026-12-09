@@ -107,7 +107,7 @@ typedef struct {
 
 /* ── LSP Client ─────────────────────────────────────────────── */
 
-typedef struct {
+typedef struct LSPClient {
     pid_t  child_pid;
     int    stdin_fd;     /* write requests to server */
     int    stdout_fd;    /* read responses from server */

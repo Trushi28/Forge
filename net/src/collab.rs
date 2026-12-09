@@ -181,6 +181,10 @@ impl CollabManager {
         self.sessions.get_mut(&id)
     }
 
+    pub fn has_session(&self, id: u64) -> bool {
+        self.sessions.contains_key(&id)
+    }
+
     /// Close a session
     pub fn close_session(&mut self, id: u64) {
         if let Some(session) = self.sessions.get_mut(&id) {

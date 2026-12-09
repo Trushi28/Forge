@@ -396,9 +396,10 @@ fn test_crypto_nonce_not_reused_across_sessions() {
     assert_ne!(f1.nonce_b64, f2.nonce_b64, "(key, nonce) must never repeat");
 
     // And the other side can still decrypt.
-    let rx = b.session(&a.public_key_b64()).unwrap();
-    assert_eq!(rx.decrypt(&f1).unwrap(), b"one");
-    assert_eq!(rx.decrypt(&f2).unwrap(), b"two");
+    let mut rx1 = b.session(&a.public_key_b64()).unwrap();
+    let mut rx2 = b.session(&a.public_key_b64()).unwrap();
+    assert_eq!(rx1.decrypt(&f1).unwrap(), b"one");
+    assert_eq!(rx2.decrypt(&f2).unwrap(), b"two");
     let _ = std::fs::remove_dir_all(dir_a);
     let _ = std::fs::remove_dir_all(dir_b);
 }

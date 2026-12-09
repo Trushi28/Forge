@@ -15,6 +15,7 @@ typedef struct {
     bool  use_spaces;
     bool  show_line_numbers;
     bool  mouse_enabled;
+    bool  modal_editing;
     int   scrolloff;
     char  theme_name[64];
 
@@ -64,6 +65,7 @@ typedef struct {
     
     char  bottombar_widgets[8][64];
     int   bottombar_widget_count;
+    bool  bottombar_visible;
     
     char  topbar_widgets[8][64];
     int   topbar_widget_count;

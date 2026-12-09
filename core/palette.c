@@ -409,14 +409,6 @@ void palette_render(PaletteState *ps, ForgeTheme *theme,
     /* Go-to-line has no result list; it used to draw a column of blank rows. */
     if (ps->mode == PALETTE_GOTO_LINE) max_results = 0;
 
-    /* Calculate dynamic popup height for proper centering */
-    int popup_height = 4;
-    if (ps->mode == PALETTE_COMMANDS) {
-        popup_height += max_results * 2;
-    } else {
-        popup_height += max_results;
-    }
-
     /* Position at upper quarter, not center */
     int col = (term_width - popup_width) / 2 + 1;
     int row = term_height / 4;

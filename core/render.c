@@ -3,6 +3,7 @@
 #include "buffer.h"
 #include "theme.h"
 #include "ui.h"
+#include "lsp.h"
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -79,6 +80,8 @@ static void free_cell_bufs(RenderState *r) {
 void render_init(RenderState *r, int width, int height) {
     r->width         = width;
     r->height        = height;
+    r->viewport_col  = 0;
+    r->clear_terminal = true;
     r->scroll_row    = 0;
     r->scroll_col    = 0;
     r->out_cap       = 65536;
@@ -229,46 +232,144 @@ typedef enum {
     HL_CONSTANT
 } HighlightKind;
 
-static const char *c_keywords[] = {
+typedef enum {
+    SYNTAX_GENERIC, SYNTAX_C, SYNTAX_RUST, SYNTAX_PYTHON,
+    SYNTAX_JS, SYNTAX_GO, SYNTAX_SHELL, SYNTAX_JSON, SYNTAX_TOML
+} SyntaxLanguage;
+
+typedef struct {
+    bool in_block_comment;
+    char multiline_quote;
+    int multiline_quote_width;
+} SyntaxState;
+
+static const char *const c_keywords[] = {
     "auto", "break", "case", "const", "continue", "default", "do",
     "else", "enum", "extern", "for", "goto", "if", "inline",
     "register", "restrict", "return", "sizeof", "static", "struct",
-    "switch", "typedef", "union", "volatile", "while",
-    /* Rust/JS/Go additions */
-    "fn", "let", "mut", "pub", "impl", "trait", "match", "use", "mod",
-    "crate", "self", "super", "async", "await", "yield",
-    "function", "var", "class", "new", "this", "throw", "try", "catch",
-    "finally", "import", "export", "from", "extends",
-    "func", "package", "defer", "go", "range", "select", "chan",
-    NULL
+    "switch", "typedef", "union", "volatile", "while", NULL
+};
+static const char *const rust_keywords[] = {
+    "as", "async", "await", "break", "const", "continue", "crate",
+    "dyn", "else", "enum", "extern", "false", "fn", "for", "if",
+    "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+    "pub", "ref", "return", "self", "Self", "static", "struct",
+    "super", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "yield", NULL
+};
+static const char *const python_keywords[] = {
+    "and", "as", "assert", "async", "await", "break", "class",
+    "continue", "def", "del", "elif", "else", "except", "False",
+    "finally", "for", "from", "global", "if", "import", "in",
+    "is", "lambda", "None", "nonlocal", "not", "or", "pass",
+    "raise", "return", "True", "try", "while", "with", "yield", NULL
+};
+static const char *const js_keywords[] = {
+    "as", "async", "await", "break", "case", "catch", "class",
+    "const", "continue", "debugger", "default", "delete", "do",
+    "else", "export", "extends", "false", "finally", "for", "from",
+    "function", "if", "import", "in", "instanceof", "let", "new",
+    "null", "return", "static", "super", "switch", "this", "throw",
+    "true", "try", "typeof", "undefined", "var", "void", "while",
+    "yield", NULL
+};
+static const char *const go_keywords[] = {
+    "break", "case", "chan", "const", "continue", "default", "defer",
+    "else", "fallthrough", "for", "func", "go", "goto", "if",
+    "import", "interface", "map", "package", "range", "return",
+    "select", "struct", "switch", "type", "var", NULL
+};
+static const char *const shell_keywords[] = {
+    "case", "coproc", "do", "done", "elif", "else", "esac", "export",
+    "fi", "for", "function", "if", "in", "local", "readonly", "select",
+    "set", "then", "time", "trap", "typeset", "until", "while", NULL
+};
+static const char *const json_keywords[] = {"false", "null", "true", NULL};
+static const char *const toml_keywords[] = {"false", "true", NULL};
+
+static const char *const c_types[] = {
+    "bool", "char", "double", "float", "int", "long", "short",
+    "signed", "size_t", "ssize_t", "uint8_t", "uint16_t", "uint32_t",
+    "uint64_t", "unsigned", "void", NULL
+};
+static const char *const rust_types[] = {
+    "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64",
+    "i128", "isize", "str", "String", "u8", "u16", "u32", "u64",
+    "u128", "usize", "Vec", "Option", "Result", "Box", "Self", NULL
+};
+static const char *const go_types[] = {
+    "bool", "byte", "complex64", "complex128", "error", "float32",
+    "float64", "int", "int8", "int16", "int32", "int64", "rune",
+    "string", "uint", "uint8", "uint16", "uint32", "uint64", NULL
+};
+static const char *const generic_keywords[] = {
+    "break", "case", "class", "const", "continue", "else", "enum",
+    "for", "function", "if", "import", "let", "return", "struct",
+    "switch", "try", "var", "while", NULL
+};
+static const char *const generic_types[] = {
+    "bool", "char", "double", "float", "int", "long", "short", "void", NULL
+};
+static const char *const common_constants[] = {
+    "EOF", "EXIT_FAILURE", "EXIT_SUCCESS", "FALSE", "NULL", "STDERR_FILENO",
+    "STDIN_FILENO", "STDOUT_FILENO", "TRUE", "false", "nil", "null",
+    "None", "Some", "Ok", "Err", "true", "undefined", NULL
 };
 
-static const char *c_types[] = {
-    "int", "char", "void", "float", "double", "long", "short", "unsigned",
-    "signed", "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
-    "int8_t", "int16_t", "int32_t", "int64_t", "ssize_t", "bool",
-    "true", "false", "NULL",
-    /* Rust types */
-    "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128",
-    "f32", "f64", "usize", "isize", "String", "Vec", "Option", "Result",
-    "Box", "Self",
-    /* Go types */
-    "string", "byte", "rune", "error", "nil",
-    NULL
-};
+static bool word_match(const char *word, int len, const char *const list[]);
 
-static const char *c_constants[] = {
-    "TRUE", "FALSE", "NULL", "EOF", "STDIN_FILENO", "STDOUT_FILENO",
-    "STDERR_FILENO", "EXIT_SUCCESS", "EXIT_FAILURE",
-    "None", "Some", "Ok", "Err", "undefined", "null",
-    NULL
-};
+static SyntaxLanguage syntax_for_filename(const char *filename) {
+    char clean_name[128];
+    if (filename) {
+        snprintf(clean_name, sizeof(clean_name), "%s", filename);
+        char *modified = strstr(clean_name, " ●");
+        if (modified && modified[4] == '\0') *modified = '\0';
+    } else {
+        clean_name[0] = '\0';
+    }
+    const char *ext = filename ? strrchr(clean_name, '.') : NULL;
+    if (!ext) return SYNTAX_GENERIC;
+    if (!strcmp(ext, ".c") || !strcmp(ext, ".h") || !strcmp(ext, ".cc") ||
+        !strcmp(ext, ".cpp") || !strcmp(ext, ".hpp") || !strcmp(ext, ".cxx"))
+        return SYNTAX_C;
+    if (!strcmp(ext, ".rs")) return SYNTAX_RUST;
+    if (!strcmp(ext, ".py") || !strcmp(ext, ".pyi")) return SYNTAX_PYTHON;
+    if (!strcmp(ext, ".js") || !strcmp(ext, ".jsx") || !strcmp(ext, ".ts") ||
+        !strcmp(ext, ".tsx")) return SYNTAX_JS;
+    if (!strcmp(ext, ".go")) return SYNTAX_GO;
+    if (!strcmp(ext, ".sh") || !strcmp(ext, ".bash") || !strcmp(ext, ".zsh"))
+        return SYNTAX_SHELL;
+    if (!strcmp(ext, ".json") || !strcmp(ext, ".jsonc")) return SYNTAX_JSON;
+    if (!strcmp(ext, ".toml")) return SYNTAX_TOML;
+    return SYNTAX_GENERIC;
+}
+
+static bool syntax_word_match(const char *word, int len, SyntaxLanguage lang,
+                              bool type_word) {
+    const char *const *list = generic_keywords;
+    if (type_word) {
+        list = generic_types;
+        if (lang == SYNTAX_C) list = c_types;
+        else if (lang == SYNTAX_RUST) list = rust_types;
+        else if (lang == SYNTAX_GO) list = go_types;
+    } else {
+        if (lang == SYNTAX_C) list = c_keywords;
+        else if (lang == SYNTAX_RUST) list = rust_keywords;
+        else if (lang == SYNTAX_PYTHON) list = python_keywords;
+        else if (lang == SYNTAX_JS) list = js_keywords;
+        else if (lang == SYNTAX_GO) list = go_keywords;
+        else if (lang == SYNTAX_SHELL) list = shell_keywords;
+        else if (lang == SYNTAX_JSON) list = json_keywords;
+        else if (lang == SYNTAX_TOML) list = toml_keywords;
+    }
+    return word_match(word, len, list);
+}
 
 static bool is_word_char(char c) {
     return isalnum((unsigned char)c) || c == '_';
 }
 
-static bool word_match(const char *word, int len, const char *list[]) {
+static bool word_match(const char *word, int len, const char *const list[]) {
     for (int i = 0; list[i]; i++) {
         int wl = (int)strlen(list[i]);
         if (wl == len && memcmp(word, list[i], len) == 0)
@@ -280,26 +381,52 @@ static bool word_match(const char *word, int len, const char *list[]) {
 /* Classify each character of `line` into hl_out[].
    Handles // comments, "strings", 'chars', numbers, keywords.  */
 static void highlight_line(const char *line, int len, HighlightKind *hl_out,
-                           bool *in_block_comment) {
+                           SyntaxState *state, SyntaxLanguage language) {
     int i = 0;
 
     /* If we're inside a block comment from a previous line */
-    if (*in_block_comment) {
+    if (state->in_block_comment) {
         while (i < len) {
             hl_out[i] = HL_COMMENT;
             if (i + 1 < len && line[i] == '*' && line[i + 1] == '/') {
                 hl_out[i + 1] = HL_COMMENT;
                 i += 2;
-                *in_block_comment = false;
+                state->in_block_comment = false;
                 break;
             }
             i++;
         }
     }
 
+    /* Carry Python triple-quoted strings and JavaScript template literals
+       across lines. Interpolation is intentionally colored as string text. */
+    if (state->multiline_quote) {
+        char quote = state->multiline_quote;
+        int width = state->multiline_quote_width;
+        while (i < len) {
+            bool closes = i + width <= len;
+            for (int q = 0; closes && q < width; q++)
+                if (line[i + q] != quote) closes = false;
+            if (closes) {
+                for (int q = 0; q < width; q++) hl_out[i++] = HL_STRING;
+                state->multiline_quote = 0;
+                state->multiline_quote_width = 0;
+                break;
+            }
+            if (line[i] == '\\' && i + 1 < len) hl_out[i++] = HL_STRING;
+            hl_out[i++] = HL_STRING;
+        }
+        if (state->multiline_quote) return;
+    }
+
     while (i < len) {
         /* Preprocessor: # at start of line (after whitespace) */
-        if (line[i] == '#') {
+        if ((language == SYNTAX_PYTHON || language == SYNTAX_SHELL ||
+             language == SYNTAX_TOML) && line[i] == '#') {
+            while (i < len) hl_out[i++] = HL_COMMENT;
+            break;
+        }
+        if (language == SYNTAX_C && line[i] == '#') {
             bool at_start = true;
             for (int j = 0; j < i; j++) {
                 if (line[j] != ' ' && line[j] != '\t') {
@@ -315,13 +442,13 @@ static void highlight_line(const char *line, int len, HighlightKind *hl_out,
 
         /* Block comment start */
         if (i + 1 < len && line[i] == '/' && line[i + 1] == '*') {
-            *in_block_comment = true;
+            state->in_block_comment = true;
             while (i < len) {
                 hl_out[i] = HL_COMMENT;
                 if (i + 1 < len && line[i] == '*' && line[i + 1] == '/') {
                     hl_out[i + 1] = HL_COMMENT;
                     i += 2;
-                    *in_block_comment = false;
+                    state->in_block_comment = false;
                     break;
                 }
                 i++;
@@ -335,16 +462,51 @@ static void highlight_line(const char *line, int len, HighlightKind *hl_out,
             break;
         }
 
-        /* String: "..." */
-        if (line[i] == '"') {
+        /* Python triple-quoted strings can span any number of lines. */
+        if (language == SYNTAX_PYTHON &&
+            (line[i] == '"' || line[i] == '\'') && i + 2 < len &&
+            line[i + 1] == line[i] && line[i + 2] == line[i]) {
+            char quote = line[i];
             hl_out[i++] = HL_STRING;
-            while (i < len && line[i] != '"') {
+            hl_out[i++] = HL_STRING;
+            hl_out[i++] = HL_STRING;
+            bool closed = false;
+            while (i < len) {
+                bool closes = i + 2 < len && line[i] == quote &&
+                              line[i + 1] == quote && line[i + 2] == quote;
+                if (closes) {
+                    hl_out[i++] = HL_STRING;
+                    hl_out[i++] = HL_STRING;
+                    hl_out[i++] = HL_STRING;
+                    closed = true;
+                    break;
+                }
+                if (line[i] == '\\' && i + 1 < len) hl_out[i++] = HL_STRING;
+                hl_out[i++] = HL_STRING;
+            }
+            if (!closed) {
+                state->multiline_quote = quote;
+                state->multiline_quote_width = 3;
+            }
+            continue;
+        }
+
+        /* Strings: quoted literals and JavaScript template literals. */
+        if (line[i] == '"' || (language == SYNTAX_JS && line[i] == '`')) {
+            char quote = line[i];
+            bool multiline = language == SYNTAX_JS && quote == '`';
+            hl_out[i++] = HL_STRING;
+            while (i < len && line[i] != quote) {
                 if (line[i] == '\\' && i + 1 < len) {
                     hl_out[i++] = HL_STRING;
                 }
                 hl_out[i++] = HL_STRING;
             }
             if (i < len) hl_out[i++] = HL_STRING;
+            else if (multiline) {
+                state->multiline_quote = quote;
+                state->multiline_quote_width = 1;
+            }
             continue;
         }
 
@@ -392,11 +554,11 @@ static void highlight_line(const char *line, int len, HighlightKind *hl_out,
             bool is_func = (j < len && line[j] == '(');
 
             HighlightKind kind = HL_NORMAL;
-            if (word_match(line + start, wlen, c_keywords))
+            if (syntax_word_match(line + start, wlen, language, false))
                 kind = HL_KEYWORD;
-            else if (word_match(line + start, wlen, c_types))
+            else if (syntax_word_match(line + start, wlen, language, true))
                 kind = HL_TYPE;
-            else if (word_match(line + start, wlen, c_constants))
+            else if (word_match(line + start, wlen, common_constants))
                 kind = HL_CONSTANT;
             else if (is_func)
                 kind = HL_FUNCTION;
@@ -504,23 +666,26 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
         : cx + 1;
     free(cursor_line);
 
-    stream_printf(r, "\x1b[%d;1H", r->height);
+    stream_printf(r, "\x1b[%d;%dH", r->height, r->viewport_col + 1);
 
     if (r->theme) {
         ForgeTheme *t = r->theme;
+        const char *mode_badge = !r->modal_editing ? "  FORGE  " :
+                                 (r->insert_mode ? " INSERT " :
+                                  (r->visual_mode ? " VISUAL " : " NORMAL "));
 
         /* ── Left: Mode badge ── */
         stream_bg(r, t->statusbar_accent);
         stream_fg(r, t->statusbar_bg);
         stream_str(r, ESC_BOLD);
-        stream_str(r, "  FORGE  ");
+        stream_str(r, mode_badge);
         stream_str(r, ESC_RESET);
 
         /* Powerline separator from accent to statusbar bg */
         stream_fg(r, t->statusbar_accent);
         stream_bg(r, t->statusbar_bg);
         stream_str(r, "\xee\x82\xb0");
-        int left_len = 9 + 1; /* "  FORGE  " + powerline char */
+        int left_len = (int)strlen(mode_badge) + 1; /* badge + powerline char */
 
         /* ── Left: Status message ── */
         stream_fg(r, t->statusbar_fg);
@@ -539,16 +704,66 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
         const char *branch = (r->git && r->git->repo_open && r->git->branch[0])
                                ? r->git->branch : NULL;
 
-        /* Build right string with richer information */
-        if (branch)
-            right_len = snprintf(right_buf, sizeof(right_buf),
-                "  %s │ %s │ UTF-8 │ %zu lines │ Ln %d, Col %d  ",
-                branch, t->name, total_lines, cy + 1, display_col);
-        else
-            right_len = snprintf(right_buf, sizeof(right_buf),
-                " %s │ UTF-8 │ %zu lines │ Ln %d, Col %d  ",
-                t->name, total_lines, cy + 1, display_col);
-
+        /* Config controls the order and visibility of the right-side fields. */
+        const char *filename = (r->tab_count > 0 && r->active_tab >= 0 &&
+                                r->active_tab < r->tab_count)
+                                   ? r->tab_names[r->active_tab] : NULL;
+        const char *lsp_name = (r->lsp && r->lsp->running && r->lsp->initialized)
+                                   ? r->lsp->server_name : NULL;
+        const char *fields[8];
+        char field_storage[8][256];
+        int field_count = 0;
+        if (r->cfg) {
+            for (int i = 0; i < r->cfg->statusbar_widget_count && field_count < 8; i++) {
+                const char *name = r->cfg->statusbar_widgets[i];
+                char field[96];
+                field[0] = '\0';
+                if (strcmp(name, "mode_indicator") == 0) continue; /* shown on the left */
+                if (strcmp(name, "filename") == 0 && filename && filename[0])
+                    snprintf(field, sizeof(field), "%s", filename);
+                else if (strcmp(name, "git_branch") == 0 && branch)
+                    snprintf(field, sizeof(field), "%s", branch);
+                else if (strcmp(name, "lsp_status") == 0 && lsp_name)
+                    snprintf(field, sizeof(field), "LSP:%s", lsp_name);
+                else if (strcmp(name, "cursor_pos") == 0)
+                    snprintf(field, sizeof(field), "Ln %d, Col %d", cy + 1, display_col);
+                else if (strcmp(name, "theme") == 0)
+                    snprintf(field, sizeof(field), "%s", t->name);
+                else if (strcmp(name, "encoding") == 0)
+                    snprintf(field, sizeof(field), "UTF-8");
+                else if (strcmp(name, "line_count") == 0)
+                    snprintf(field, sizeof(field), "%zu lines", total_lines);
+                else
+                    continue;
+                if (field[0]) {
+                    snprintf(field_storage[field_count], sizeof(field_storage[field_count]), "%s", field);
+                    fields[field_count] = field_storage[field_count];
+                    field_count++;
+                }
+            }
+        }
+        if (!r->cfg) {
+            char fallback[256];
+            if (branch)
+                snprintf(fallback, sizeof(fallback), "%s │ %s │ UTF-8 │ %zu lines │ Ln %d, Col %d",
+                         branch, t->name, total_lines, cy + 1, display_col);
+            else
+                snprintf(fallback, sizeof(fallback), "%s │ UTF-8 │ %zu lines │ Ln %d, Col %d",
+                         t->name, total_lines, cy + 1, display_col);
+            snprintf(field_storage[field_count], sizeof(field_storage[field_count]), "%s", fallback);
+            fields[field_count] = field_storage[field_count];
+            field_count++;
+        }
+        for (int i = 0; i < field_count; i++) {
+            if (i) {
+                size_t used = strlen(right_buf);
+                if (used + sizeof(" │ ") <= sizeof(right_buf))
+                    strncat(right_buf, " │ ", sizeof(right_buf) - used - 1);
+            }
+            size_t used = strlen(right_buf);
+            if (used < sizeof(right_buf) - 1)
+                strncat(right_buf, fields[i], sizeof(right_buf) - used - 1);
+        }
         right_len = (int)utf8_display_width(right_buf, strlen(right_buf));
 
         int pad = r->width - left_len - right_len;
@@ -556,12 +771,15 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
         for (int i = 0; i < pad; i++) stream_append(r, " ", 1);
 
         stream_fg(r, t->statusbar_fg);
-        stream_append(r, right_buf, right_len < (int)sizeof(right_buf) - 1 ? right_len : (int)sizeof(right_buf) - 1);
+        stream_append(r, right_buf, (int)strlen(right_buf));
     } else {
         stream_str(r, "\x1b[7m\x1b[1m");
 
         char left[256];
-        int ll = snprintf(left, sizeof(left), "  FORGE  │  %s",
+        const char *mode_badge = !r->modal_editing ? "FORGE" :
+                                 (r->insert_mode ? "INSERT" :
+                                  (r->visual_mode ? "VISUAL" : "NORMAL"));
+        int ll = snprintf(left, sizeof(left), "  %s  │  %s", mode_badge,
                           r->status_msg[0] ? r->status_msg : "ready");
         stream_append(r, left, ll < (int)sizeof(left) - 1 ? ll : (int)sizeof(left) - 1);
 
@@ -595,7 +813,7 @@ static void timeline_widget_render(Widget *self, RenderState *r, Buffer *b) {
     GitState *gs = r->git;
 
     /* ── Top border ──────────────────────────────────────── */
-    stream_printf(r, "\x1b[%d;1H", timeline_row);
+    stream_printf(r, "\x1b[%d;%dH", timeline_row, r->viewport_col + 1);
     stream_bg(r, t->gutter_bg);
     stream_fg(r, t->accent);
     stream_str(r, "─");
@@ -604,7 +822,7 @@ static void timeline_widget_render(Widget *self, RenderState *r, Buffer *b) {
     stream_str(r, ESC_RESET);
 
     /* ── Commit strip ────────────────────────────────────── */
-    stream_printf(r, "\x1b[%d;1H", timeline_row + 1);
+    stream_printf(r, "\x1b[%d;%dH", timeline_row + 1, r->viewport_col + 1);
     stream_bg(r, t->gutter_bg);
     stream_fg(r, t->gutter_fg);
     stream_str(r, " ◄ ");
@@ -669,7 +887,7 @@ static void timeline_widget_render(Widget *self, RenderState *r, Buffer *b) {
     stream_str(r, ESC_RESET);
 
     /* ── Detail row (message + author + date) ────────────── */
-    stream_printf(r, "\x1b[%d;1H", timeline_row + 2);
+    stream_printf(r, "\x1b[%d;%dH", timeline_row + 2, r->viewport_col + 1);
     stream_bg(r, t->gutter_bg);
     stream_fg(r, t->statusbar_fg);
 
@@ -733,7 +951,7 @@ static void blame_render(RenderState *r, int cy) {
         int blame_col = r->width - BLAME_COL_WIDTH;
         if (blame_col < GUTTER_WIDTH + 20) continue;  /* too narrow */
 
-        stream_printf(r, "\x1b[%d;%dH", y + 1, blame_col);
+        stream_printf(r, "\x1b[%d;%dH", y + 1, blame_col + r->viewport_col);
 
         /* Format relative time */
         char timestr[16];
@@ -872,13 +1090,13 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
 
     /* Full clear on first paint / resize */
     if (r->full_redraw) {
-        stream_str(r, "\x1b[2J");
+        if (r->clear_terminal) stream_str(r, "\x1b[2J");
         /* Set terminal background color for the whole screen */
         if (r->theme) {
             stream_bg(r, r->theme->bg);
             /* Fill every cell with background */
             for (int y = 0; y < r->height; y++) {
-                stream_printf(r, "\x1b[%d;1H", y + 1);
+                stream_printf(r, "\x1b[%d;%dH", y + 1, r->viewport_col + 1);
                 for (int x = 0; x < r->width; x++)
                     stream_append(r, " ", 1);
             }
@@ -894,7 +1112,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
     if (show_tabs) {
         text_rows--;  /* reserve top row for tab bar */
 
-        stream_printf(r, "\x1b[1;1H");
+        stream_printf(r, "\x1b[1;%dH", r->viewport_col + 1);
         if (r->theme) {
             ForgeTheme *t = r->theme;
             stream_bg(r, t->gutter_bg);
@@ -975,8 +1193,12 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
 
     size_t total_lines = buffer_line_count(b);
 
-    /* Track block comment state across lines */
-    bool in_block_comment = false;
+    /* Carry comments and multiline literals from the file's start to the view. */
+    SyntaxState syntax_state = {0};
+    const char *active_filename = (r->tab_count > 0 && r->active_tab >= 0 &&
+                                   r->active_tab < r->tab_count)
+                                      ? r->tab_names[r->active_tab] : NULL;
+    SyntaxLanguage language = syntax_for_filename(active_filename);
 
 
     /* ── Build back-buffer (text rows) ───────────────────────*/
@@ -993,8 +1215,6 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
     ui_render_slots(ui, r, b);
 
     /* ── Diff & emit text rows with syntax highlighting ──────*/
-    /* Reset block comment state for actual rendering pass */
-    in_block_comment = false;
     if (r->scroll_row > 0) {
         for (int y = 0; y < r->scroll_row && (size_t)y < total_lines; y++) {
             char *line = buffer_get_line(b, y);
@@ -1002,7 +1222,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                 int llen = (int)strlen(line);
                 HighlightKind *hl = malloc(llen * sizeof(HighlightKind));
                 memset(hl, 0, llen * sizeof(HighlightKind));
-                highlight_line(line, llen, hl, &in_block_comment);
+                highlight_line(line, llen, hl, &syntax_state, language);
                 free(hl);
                 free(line);
             }
@@ -1013,7 +1233,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
         if (memcmp(r->front_buffer[y], r->back_buffer[y], r->width) == 0
             && !r->theme)
             continue;
-        stream_printf(r, "\x1b[%d;1H", y + 1 + row_offset);
+        stream_printf(r, "\x1b[%d;%dH", y + 1 + row_offset, r->viewport_col + 1);
         stream_str(r, ESC_RESET);
 
         int logical = r->scroll_row + y;
@@ -1089,11 +1309,11 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                 if (llen > 0) {
                     hl = malloc(llen * sizeof(HighlightKind));
                     memset(hl, 0, llen * sizeof(HighlightKind));
-                    highlight_line(line, llen, hl, &in_block_comment);
+                    highlight_line(line, llen, hl, &syntax_state, language);
                 } else {
                     /* Empty line — still need to maintain block comment state */
                     HighlightKind dummy;
-                    highlight_line("", 0, &dummy, &in_block_comment);
+                    highlight_line("", 0, &dummy, &syntax_state, language);
                 }
 
                 int text_cols = r->width - gutter_w - 1; /* -1 for diag col */
@@ -1152,10 +1372,14 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                     }
 
                     uint32_t cp;
-                    size_t n = utf8_decode(line + byte_pos,
-                                           (size_t)llen - byte_pos, &cp);
+                    (void)utf8_decode(line + byte_pos,
+                                      (size_t)llen - byte_pos, &cp);
+                    size_t next = utf8_grapheme_next(line, (size_t)llen,
+                                                     byte_pos);
+                    size_t n = next - byte_pos;
                     if (!n) break;
-                    int width = utf8_codepoint_width(cp);
+                    int width = utf8_grapheme_width(line, (size_t)llen,
+                                                    byte_pos);
                     if (display_pos < (size_t)start_col) {
                         /* The left half of a wide glyph is scrolled away. */
                         size_t hidden = (size_t)start_col - display_pos;
@@ -1167,7 +1391,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                             x++;
                         }
                         display_pos += (size_t)(width > 0 ? width : 0);
-                        byte_pos += n;
+                        byte_pos = next;
                         continue;
                     }
 
@@ -1208,7 +1432,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                         x += width;
                         display_pos += (size_t)width;
                     }
-                    byte_pos += n;
+                    byte_pos = next;
                 }
 
                 if (hl) free(hl);
@@ -1243,9 +1467,13 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                                                       byte_pos);
                 while (x < cols && byte_pos < plain_len) {
                     uint32_t cp;
-                    size_t n = utf8_decode(plain_line + byte_pos,
-                                           plain_len - byte_pos, &cp);
-                    int width = utf8_codepoint_width(cp);
+                    (void)utf8_decode(plain_line + byte_pos,
+                                      plain_len - byte_pos, &cp);
+                    size_t next = utf8_grapheme_next(plain_line, plain_len,
+                                                     byte_pos);
+                    size_t n = next - byte_pos;
+                    int width = utf8_grapheme_width(plain_line, plain_len,
+                                                    byte_pos);
                     char replacement[4];
                     size_t glyph_len;
                     const char *glyph = visible_glyph(plain_line + byte_pos, n,
@@ -1266,7 +1494,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                         break;
                     }
                     if (width > 0) display_pos += (size_t)width;
-                    byte_pos += n;
+                    byte_pos = next;
                 }
                 free(plain_line);
             }
@@ -1335,12 +1563,12 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                 int clen;
                 if (r->theme) {
                     clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[48;2;%u;%u;%um\x1b[38;2;%u;%u;%um",
-                                    p_screen_row, p_screen_col,
+                                    p_screen_row, p_screen_col + r->viewport_col,
                                     r->theme->accent.r, r->theme->accent.g, r->theme->accent.b,
                                     r->theme->bg.r, r->theme->bg.g, r->theme->bg.b);
                 } else {
                     clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[43m",
-                                    p_screen_row, p_screen_col);
+                                    p_screen_row, p_screen_col + r->viewport_col);
                 }
                 if (clen > 0) {
                     (void)write(STDOUT_FILENO, cbuf, clen);
@@ -1385,11 +1613,11 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                 int clen;
                 if (r->theme) {
                     clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[38;2;%u;%u;%um\x1b[4m",
-                                    screen_row, screen_col,
+                                    screen_row, screen_col + r->viewport_col,
                                     r->theme->accent.r, r->theme->accent.g, r->theme->accent.b);
                 } else {
                     clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[33m\x1b[4m",
-                                    screen_row, screen_col);
+                                    screen_row, screen_col + r->viewport_col);
                 }
                 if (clen > 0) {
                     (void)write(STDOUT_FILENO, cbuf, clen);
@@ -1411,7 +1639,8 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
     int screen_col = visual_cx - r->scroll_col + final_gutter_w + 1 + 1; /* +1 for diag col */
     
     char cbuf[128];
-    int clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH" ESC_SHOW_CURSOR, screen_row, screen_col);
+    int clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH" ESC_SHOW_CURSOR,
+                        screen_row, screen_col + r->viewport_col);
     if (clen > 0) {
         (void)write(STDOUT_FILENO, cbuf, clen);
     }

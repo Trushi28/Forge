@@ -20,7 +20,9 @@ enum KeyCode {
   KEY_CTRL_S = 19, /* save                         */
   KEY_CTRL_T = 20, /* git timeline                 */
   KEY_CTRL_U = 21, /* delete to line start         */
+  KEY_CTRL_V = 22, /* paste from system clipboard  */
   KEY_CTRL_W = 23, /* delete word back             */
+  KEY_CTRL_BACKSLASH = 28, /* toggle split view        */
   KEY_CTRL_Y = 25, /* redo                         */
   KEY_CTRL_Z = 26, /* undo                         */
   KEY_ESC = 27,

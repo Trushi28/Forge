@@ -99,6 +99,7 @@ void plugin_host_free(PluginHost *ph);
 /* Scan a directory for .so plugins and load them */
 int  plugin_host_load_dir(PluginHost *ph, const char *dir);
 int  plugin_workers_load_dir(PluginHost *ph, const char *dir);
+bool plugin_worker_sandbox_available(void);
 void plugin_workers_stop_all(PluginHost *ph);
 void plugin_workers_poll(PluginHost *ph);
 int  plugin_cli(int argc, char **argv);

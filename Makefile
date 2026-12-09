@@ -24,7 +24,17 @@ else
   GIT_LDFLAGS =
 endif
 
+# Use utf8proc for complete grapheme boundaries when installed. The built-in
+# Unicode fallback keeps the editor buildable without this optional library.
+ifneq ($(WITH_UTF8PROC),0)
+ifneq ($(shell pkg-config --exists libutf8proc 2>/dev/null && echo yes),)
+  CFLAGS += -DHAS_UTF8PROC $(shell pkg-config --cflags libutf8proc 2>/dev/null)
+  UTF8PROC_LDFLAGS = $(shell pkg-config --libs libutf8proc 2>/dev/null)
+endif
+endif
+
 SRCS = $(SRCDIR)/arena.c      \
+       $(SRCDIR)/clipboard.c  \
        $(SRCDIR)/utf8.c       \
        $(SRCDIR)/buffer.c     \
        $(SRCDIR)/config.c     \
@@ -56,14 +66,14 @@ $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(GIT_LDFLAGS) -ldl
+	$(CC) $(CFLAGS) -o $@ $^ $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) -ldl
 
 # Rebuild every object when the compiler flags change (e.g. libgit2 toggled).
 # Without this, `make` after installing libgit2 said "Nothing to be done" and
 # kept the no-op git.o stub.  Header dependencies are tracked with -MMD, so an
 # edited .h (e.g. buffer.h's struct) also rebuilds its users.
 $(BUILDDIR)/.flags: FORCE | $(BUILDDIR)
-	@echo '$(CC) $(CFLAGS) $(GIT_LDFLAGS)' | cmp -s - $@ || echo '$(CC) $(CFLAGS) $(GIT_LDFLAGS)' > $@
+	@echo '$(CC) $(CFLAGS) $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS)' | cmp -s - $@ || echo '$(CC) $(CFLAGS) $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS)' > $@
 
 FORCE:
 
@@ -84,7 +94,7 @@ plugins: $(BUILDDIR)
 
 # ── Test suite ────────────────────────────────────────────────
 test: $(BUILDDIR) $(TEST_OBJS)
-	$(CC) $(CFLAGS) -o $(BUILDDIR)/test_forge $(TESTDIR)/test_main.c $(TEST_OBJS) $(GIT_LDFLAGS) -ldl
+	$(CC) $(CFLAGS) -o $(BUILDDIR)/test_forge $(TESTDIR)/test_main.c $(TEST_OBJS) $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) -ldl
 	@echo "════════════════════════════════════════════════"
 	@echo "  Running Forge C core tests"
 	@echo "════════════════════════════════════════════════"

@@ -156,6 +156,8 @@ typedef struct {
     char       current_selection[256];
     unsigned   executed_handlers;
     unsigned   failed_loads;
+    void (*wrap_selection)(void *ctx, const char *prefix, const char *suffix);
+    void *wrap_selection_ctx;
 } ForgeScriptVM;
 
 /* ── Public API ────────────────────────────────────────────── */
@@ -163,6 +165,9 @@ typedef struct {
 /* Initialize the VM */
 void fs_vm_init(ForgeScriptVM *vm);
 void fs_vm_set_shell_enabled(ForgeScriptVM *vm, bool enabled);
+void fs_vm_set_wrap_callback(ForgeScriptVM *vm,
+                             void (*callback)(void *, const char *, const char *),
+                             void *ctx);
 
 /* Free the VM and all scripts */
 void fs_vm_free(ForgeScriptVM *vm);
@@ -185,6 +190,6 @@ void fs_vm_fire_event(ForgeScriptVM *vm, FSEventType event,
                       const char *filepath);
 
 /* Fire a keypress event with key combo string */
-void fs_vm_fire_keypress(ForgeScriptVM *vm, const char *key_combo);
+bool fs_vm_fire_keypress(ForgeScriptVM *vm, const char *key_combo);
 
 #endif /* FORGE_SCRIPT_H */

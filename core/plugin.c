@@ -15,6 +15,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <ctype.h>
+#include <sys/resource.h>
 
 /* ══════════════════════════════════════════════════════════════
    Global plugin host pointer — used by forge_api functions
@@ -22,6 +23,54 @@
    ══════════════════════════════════════════════════════════════ */
 
 static PluginHost *g_plugin_host = NULL;
+static int g_worker_sandbox_state = -1;
+
+/* Run a worker with a private mount, PID, IPC, UTS and network namespace.
+   Only the system runtime is readable; /tmp is the sole writable location. */
+static void exec_worker_sandboxed(const char *path) {
+    execlp("bwrap", "bwrap",
+           "--unshare-all", "--die-with-parent", "--new-session",
+           "--ro-bind", "/usr", "/usr",
+           "--symlink", "usr/lib", "/lib",
+           "--symlink", "usr/lib", "/lib64",
+           "--symlink", "usr/bin", "/bin",
+           "--ro-bind", "/etc", "/etc",
+           "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+           "--dir", "/plugin",
+           "--ro-bind", path, "/plugin/worker",
+           "--chdir", "/tmp", "--clearenv",
+           "--setenv", "HOME", "/tmp",
+           "--setenv", "TMPDIR", "/tmp",
+           "--setenv", "PATH", "/usr/bin:/bin",
+           "--", "/plugin/worker", (char *)NULL);
+}
+
+bool plugin_worker_sandbox_available(void) {
+    if (g_worker_sandbox_state >= 0) return g_worker_sandbox_state != 0;
+    if (access("/usr/bin/true", X_OK) != 0) {
+        g_worker_sandbox_state = 0;
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        FILE *null = freopen("/dev/null", "w", stderr);
+        (void)null;
+        exec_worker_sandboxed("/usr/bin/true");
+        _exit(127);
+    }
+    if (pid < 0) {
+        g_worker_sandbox_state = 0;
+        return false;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        g_worker_sandbox_state = 0;
+        return false;
+    }
+    g_worker_sandbox_state = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return g_worker_sandbox_state != 0;
+}
 
 /* ══════════════════════════════════════════════════════════════
    Editor context — set by main.c so plugin API functions can
@@ -422,6 +471,12 @@ static bool worker_start(PluginHost *ph, const char *path) {
     struct stat st;
     if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || access(path, X_OK) != 0)
         return false;
+    if (!plugin_worker_sandbox_available()) {
+        fprintf(stderr, "forge: worker %s refused: Bubblewrap sandbox unavailable\n", path);
+        return false;
+    }
+    char resolved_path[PATH_MAX];
+    if (!realpath(path, resolved_path)) return false;
 
     int to_child[2], from_child[2];
     if (pipe2(to_child, O_CLOEXEC) != 0) return false;
@@ -430,11 +485,23 @@ static bool worker_start(PluginHost *ph, const char *path) {
     }
     pid_t pid = fork();
     if (pid == 0) {
+        struct rlimit cpu_limit = {30, 30};
+        struct rlimit memory_limit = {512u * 1024u * 1024u,
+                                      512u * 1024u * 1024u};
+        struct rlimit fd_limit = {32, 32};
+        struct rlimit core_limit = {0, 0};
+        (void)setrlimit(RLIMIT_CPU, &cpu_limit);
+        (void)setrlimit(RLIMIT_AS, &memory_limit);
+        (void)setrlimit(RLIMIT_NOFILE, &fd_limit);
+        (void)setrlimit(RLIMIT_CORE, &core_limit);
         (void)dup2(to_child[0], STDIN_FILENO);
         (void)dup2(from_child[1], STDOUT_FILENO);
         close(to_child[0]); close(to_child[1]);
         close(from_child[0]); close(from_child[1]);
-        execl(path, path, (char *)NULL);
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+        for (int fd = STDERR_FILENO + 1; fd < max_fd; fd++) close(fd);
+        exec_worker_sandboxed(resolved_path);
         _exit(127);
     }
     close(to_child[0]); close(from_child[1]);

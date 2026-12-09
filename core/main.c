@@ -1,5 +1,6 @@
 #include "arena.h"
 #include "buffer.h"
+#include "clipboard.h"
 #include "completion.h"
 #include "config.h"
 #include "forgescript.h"
@@ -51,6 +52,8 @@ typedef struct {
   GitState   git;
   int        lsp_session;
   bool       lsp_did_open_sent;
+  bool       lsp_dirty;
+  struct timespec lsp_last_edit;
 } BufferEntry;
 
 typedef struct {
@@ -73,6 +76,14 @@ typedef struct {
   /* ── Shared state ────────────────────────────────────────── */
   RenderState render;
   UIRegistry ui;
+  RenderState split_render;
+  UIRegistry split_ui;
+  bool split_view;
+  int active_pane;
+  int pane_buffer[2];
+  int pane_scroll_row[2];
+  int pane_scroll_col[2];
+  int terminal_cols;
   ForgeConfig cfg;
   ForgeTheme theme;
   LSPClient *lsp;
@@ -141,6 +152,8 @@ typedef struct {
   /* Visual selection */
   bool selection_active;
   int  anchor_cx, anchor_cy;
+  bool modal_insert_mode;
+  bool modal_visual_mode;
 } EditorState;
 
 static EditorState E;
@@ -148,12 +161,21 @@ static EditorState E;
 static Buffer *load_file(const char *path);
 static void open_file_at_path(const char *path);
 static void activate_lsp_for_active_buffer(void);
+static void lsp_flush_active_buffer(void);
+static void send_collab_op(int pos, bool is_insert, const char *text, int len);
+static void configure_render_views(int rows, int cols);
 
 /* ── Buffer switching ───────────────────────────────────────── */
 
 /* Save current editor state into the active BufferEntry */
 static void save_active_buffer(void) {
   if (E.buffer_count == 0) return;
+  if (E.active_pane >= 0 && E.active_pane < 2) {
+    E.pane_buffer[E.active_pane] = E.active_buf;
+    E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
+    E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
+  }
+  lsp_flush_active_buffer();
   BufferEntry *be = &E.buffers[E.active_buf];
   be->buf      = E.buf;
   be->cx       = E.cx;
@@ -162,6 +184,8 @@ static void save_active_buffer(void) {
   be->undo     = E.undo;
   be->git      = E.git;
   be->lsp_did_open_sent = E.lsp_did_open_sent;
+  be->lsp_dirty = E.lsp_dirty;
+  be->lsp_last_edit = E.lsp_last_edit;
   if (E.filepath)
     snprintf(be->filepath, sizeof(be->filepath), "%s", E.filepath);
   memcpy(be->file_uri, E.file_uri, sizeof(be->file_uri));
@@ -172,6 +196,8 @@ static void load_buffer(int idx) {
   if (idx < 0 || idx >= E.buffer_count) return;
   BufferEntry *be = &E.buffers[idx];
   E.active_buf = idx;
+  if (E.active_pane >= 0 && E.active_pane < 2)
+    E.pane_buffer[E.active_pane] = idx;
   E.buf        = be->buf;
   E.cx         = be->cx;
   E.cy         = be->cy;
@@ -179,10 +205,15 @@ static void load_buffer(int idx) {
   E.undo       = be->undo;
   E.git        = be->git;
   E.lsp_did_open_sent = be->lsp_did_open_sent;
+  E.lsp_dirty = be->lsp_dirty;
+  E.lsp_last_edit = be->lsp_last_edit;
   E.filepath   = be->filepath;
   memcpy(E.file_uri, be->file_uri, sizeof(E.file_uri));
+  E.render.scroll_row = E.pane_scroll_row[E.active_pane];
+  E.render.scroll_col = E.pane_scroll_col[E.active_pane];
   E.extra_cursor_count = 0;
   activate_lsp_for_active_buffer();
+  E.render.lsp = (struct LSPClient *)E.lsp;
 }
 
 /* Switch to a different buffer index */
@@ -196,6 +227,52 @@ static void switch_buffer(int idx) {
   /* Keep plugin context pointing at the active buffer */
   if (g_plugin_ctx) g_plugin_ctx->buf = E.buf;
   E.render.full_redraw = true;
+}
+
+static void restore_pane_scrolls(void) {
+  E.render.scroll_row = E.pane_scroll_row[E.active_pane];
+  E.render.scroll_col = E.pane_scroll_col[E.active_pane];
+  E.split_render.scroll_row = E.pane_scroll_row[1 - E.active_pane];
+  E.split_render.scroll_col = E.pane_scroll_col[1 - E.active_pane];
+}
+
+static void toggle_split_view(void) {
+  if (!E.split_view) {
+    if (E.terminal_cols < 80) {
+      render_set_status(&E.render, "Split view needs at least 80 columns");
+      return;
+    }
+    E.pane_buffer[E.active_pane] = E.active_buf;
+    E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
+    E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
+    int other = E.buffer_count > 1 ? (E.active_buf + 1) % E.buffer_count : E.active_buf;
+    E.pane_buffer[1 - E.active_pane] = other;
+    E.pane_scroll_row[1 - E.active_pane] = E.render.scroll_row;
+    E.pane_scroll_col[1 - E.active_pane] = E.render.scroll_col;
+    E.split_view = true;
+  } else {
+    save_active_buffer();
+    E.pane_buffer[E.active_pane] = E.active_buf;
+    E.split_view = false;
+  }
+  configure_render_views(E.ui.term_h, E.terminal_cols);
+  restore_pane_scrolls();
+  E.render.full_redraw = true;
+  E.split_render.full_redraw = true;
+}
+
+static void focus_other_pane(void) {
+  if (!E.split_view) return;
+  save_active_buffer();
+  E.active_pane = 1 - E.active_pane;
+  int next = E.pane_buffer[E.active_pane];
+  if (next < 0 || next >= E.buffer_count) next = E.active_buf;
+  load_buffer(next);
+  configure_render_views(E.ui.term_h, E.terminal_cols);
+  restore_pane_scrolls();
+  E.render.full_redraw = true;
+  E.split_render.full_redraw = true;
+  if (g_plugin_ctx) g_plugin_ctx->buf = E.buf;
 }
 
 /* Add a buffer from a Buffer* and filepath. Returns index. */
@@ -685,8 +762,43 @@ static void update_layout(void) {
   bool topbar_visible = E.cfg.topbar_visible;
   bool right_panel_visible = E.guild_panel_visible || E.cfg.right_panel_visible;
   int right_panel_width = E.cfg.right_panel_width > 0 ? E.cfg.right_panel_width : 35;
-  bool bottombar_visible = E.git.timeline_visible && E.cfg.git_timeline;
+  bool bottombar_visible = E.cfg.bottombar_visible &&
+                           E.git.timeline_visible && E.cfg.git_timeline;
   ui_layout(&E.ui, topbar_visible, gutter_visible, right_panel_visible, right_panel_width, bottombar_visible);
+  if (E.split_view) {
+    ui_layout(&E.split_ui, topbar_visible, gutter_visible, right_panel_visible,
+              right_panel_width, bottombar_visible);
+  }
+}
+
+static void configure_render_views(int rows, int cols) {
+  E.terminal_cols = cols;
+  if (E.split_view && cols >= 80) {
+    int widths[2] = {(cols - 1) / 2, cols - (cols - 1) / 2 - 1};
+    int active_width = widths[E.active_pane];
+    int other_width = widths[1 - E.active_pane];
+    int active_col = E.active_pane == 0 ? 0 : widths[0] + 1;
+    int other_col = E.active_pane == 0 ? widths[0] + 1 : 0;
+    render_resize(&E.render, active_width, rows);
+    render_resize(&E.split_render, other_width, rows);
+    E.render.viewport_col = active_col;
+    E.split_render.viewport_col = other_col;
+    E.render.clear_terminal = false;
+    E.split_render.clear_terminal = false;
+    ui_resize(&E.ui, active_width, rows);
+    ui_resize(&E.split_ui, other_width, rows);
+  } else {
+    E.split_view = false;
+    render_resize(&E.render, cols, rows);
+    E.render.viewport_col = 0;
+    E.render.clear_terminal = true;
+    ui_resize(&E.ui, cols, rows);
+  }
+  render_set_theme(&E.render, &E.theme);
+  render_set_theme(&E.split_render, &E.theme);
+  update_layout();
+  E.render.full_redraw = true;
+  E.split_render.full_redraw = true;
 }
 
 /* ── Cursor helpers ─────────────────────────────────────────── */
@@ -741,8 +853,8 @@ static void clamp_cx(int *cx, int cy) {
   if (*cx > 0) {
     char *line = buffer_get_line(E.buf, cy);
     if (line) {
-      size_t prev = utf8_prev(line, (size_t)max, (size_t)*cx);
-      if (utf8_next(line, (size_t)max, prev) != (size_t)*cx)
+      size_t prev = utf8_grapheme_prev(line, (size_t)max, (size_t)*cx);
+      if (utf8_grapheme_next(line, (size_t)max, prev) != (size_t)*cx)
         *cx = (int)prev;
       free(line);
     }
@@ -818,9 +930,8 @@ static bool search_find_next(const char *query, bool forward, int from_row,
 }
 
 /* ── Word-jump helpers ──────────────────────────────────────── */
-static bool is_word_char(char c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-         (c >= '0' && c <= '9') || c == '_';
+static bool is_word_at(const char *line, size_t len, size_t offset) {
+  return utf8_is_word_at(line, len, offset);
 }
 
 static void move_word_left(void) {
@@ -835,12 +946,12 @@ static void move_word_left(void) {
   if (!line)
     return;
   size_t len = strlen(line);
-  int x = (int)utf8_prev(line, len, (size_t)E.cx);
-  while (x > 0 && !is_word_char(line[x]))
-    x = (int)utf8_prev(line, len, (size_t)x);
+  int x = (int)utf8_grapheme_prev(line, len, (size_t)E.cx);
+  while (x > 0 && !is_word_at(line, len, (size_t)x))
+    x = (int)utf8_grapheme_prev(line, len, (size_t)x);
   while (x > 0) {
-    int prev = (int)utf8_prev(line, len, (size_t)x);
-    if (!is_word_char(line[prev])) break;
+    int prev = (int)utf8_grapheme_prev(line, len, (size_t)x);
+    if (!is_word_at(line, len, (size_t)prev)) break;
     x = prev;
   }
   E.cx = x;
@@ -862,10 +973,10 @@ static void move_word_right(void) {
     return;
   size_t len = strlen(line);
   int x = E.cx;
-  while ((size_t)x < len && is_word_char(line[x]))
-    x = (int)utf8_next(line, len, (size_t)x);
-  while ((size_t)x < len && !is_word_char(line[x]))
-    x = (int)utf8_next(line, len, (size_t)x);
+  while ((size_t)x < len && is_word_at(line, len, (size_t)x))
+    x = (int)utf8_grapheme_next(line, len, (size_t)x);
+  while ((size_t)x < len && !is_word_at(line, len, (size_t)x))
+    x = (int)utf8_grapheme_next(line, len, (size_t)x);
   E.cx = x;
   clamp_cx(&E.cx, E.cy);
   free(line);
@@ -878,25 +989,19 @@ static void get_word_at_cursor(char *word, int max_len) {
   if (!line)
     return;
 
-  int len = (int)strlen(line);
-  int start = E.cx, end = E.cx;
+  size_t len = strlen(line);
+  size_t start = E.cx < 0 ? 0 : (size_t)E.cx;
+  size_t end = start;
+  while (start > 0) {
+    size_t prev = utf8_grapheme_prev(line, len, start);
+    if (!is_word_at(line, len, prev)) break;
+    start = prev;
+  }
+  while (end < len && is_word_at(line, len, end))
+    end = utf8_grapheme_next(line, len, end);
 
-  /* Expand left */
-  while (start > 0 && (line[start - 1] == '_' ||
-                       (line[start - 1] >= 'a' && line[start - 1] <= 'z') ||
-                       (line[start - 1] >= 'A' && line[start - 1] <= 'Z') ||
-                       (line[start - 1] >= '0' && line[start - 1] <= '9')))
-    start--;
-
-  /* Expand right */
-  while (end < len &&
-         (line[end] == '_' || (line[end] >= 'a' && line[end] <= 'z') ||
-          (line[end] >= 'A' && line[end] <= 'Z') ||
-          (line[end] >= '0' && line[end] <= '9')))
-    end++;
-
-  int wlen = end - start;
-  if (wlen > 0 && wlen < max_len) {
+  size_t wlen = end - start;
+  if (wlen > 0 && wlen < (size_t)max_len) {
     memcpy(word, line + start, wlen);
     word[wlen] = '\0';
   }
@@ -911,6 +1016,82 @@ static void mark_modified(void) {
   get_time(&E.lsp_last_edit);
   render_set_status(&E.render, "%s [+]",
                     E.filepath ? E.filepath : "[new file]");
+}
+
+static void script_wrap_selection(void *ctx, const char *prefix,
+                                  const char *suffix) {
+  (void)ctx;
+  if (!E.selection_active || !prefix || !suffix) return;
+  size_t anchor = buffer_get_offset(E.buf, E.anchor_cx, E.anchor_cy);
+  size_t cursor = buffer_get_offset(E.buf, E.cx, E.cy);
+  size_t start = anchor < cursor ? anchor : cursor;
+  size_t end = anchor < cursor ? cursor : anchor;
+  char *text = buffer_get_text(E.buf);
+  if (!text) return;
+  size_t text_len = strlen(text);
+  if (end > text_len) end = text_len;
+  size_t old_len = end - start;
+  size_t prefix_len = strlen(prefix), suffix_len = strlen(suffix);
+  if (prefix_len > SIZE_MAX - old_len ||
+      prefix_len + old_len > SIZE_MAX - suffix_len) {
+    free(text);
+    return;
+  }
+  size_t replacement_len = prefix_len + old_len + suffix_len;
+  char *replacement = malloc(replacement_len + 1);
+  if (!replacement) { free(text); return; }
+  memcpy(replacement, prefix, prefix_len);
+  memcpy(replacement + prefix_len, text + start, old_len);
+  memcpy(replacement + prefix_len + old_len, suffix, suffix_len);
+  replacement[replacement_len] = '\0';
+
+  undo_record_replace(&E.undo, start, text + start, old_len,
+                      replacement, replacement_len, E.cx, E.cy);
+  buffer_delete(E.buf, start, old_len);
+  buffer_insert(E.buf, start, replacement, replacement_len);
+  offset_to_rowcol(start + replacement_len, &E.cy, &E.cx);
+  E.selection_active = false;
+  E.modal_visual_mode = false;
+  mark_modified();
+  E.render.full_redraw = true;
+  render_set_status(&E.render, "Wrapped selection");
+  free(replacement);
+  free(text);
+}
+
+static bool script_key_combo(int key, char out[32]) {
+  if (key >= 1 && key <= 26) {
+    snprintf(out, 32, "Ctrl+%c", 'A' + key - 1);
+    return true;
+  }
+  return false;
+}
+
+static bool fire_selected_script_key(int key) {
+  if (!E.selection_active) return false;
+  char combo[32];
+  if (!script_key_combo(key, combo)) return false;
+  size_t a = buffer_get_offset(E.buf, E.anchor_cx, E.anchor_cy);
+  size_t c = buffer_get_offset(E.buf, E.cx, E.cy);
+  size_t start = a < c ? a : c;
+  size_t end = a < c ? c : a;
+  char *text = buffer_get_text(E.buf);
+  if (!text) return false;
+  size_t len = strlen(text);
+  if (end > len) end = len;
+  char selected[256];
+  size_t selected_len = end - start;
+  if (selected_len >= sizeof(selected)) selected_len = sizeof(selected) - 1;
+  memcpy(selected, text + start, selected_len);
+  selected[selected_len] = '\0';
+  free(text);
+  fs_vm_set_context(&E.scripts, E.filepath, selected);
+  bool handled = fs_vm_fire_keypress(&E.scripts, combo);
+  if (handled) {
+    E.selection_active = false;
+    E.render.full_redraw = true;
+  }
+  return handled;
 }
 
 /* ── LSP time-based debounce ────────────────────────────────── */
@@ -929,6 +1110,18 @@ static void lsp_debounce_sync(void) {
     }
     E.lsp_dirty = false;
   }
+}
+
+static void lsp_flush_active_buffer(void) {
+  if (!E.lsp_dirty) return;
+  if (E.lsp && E.lsp->running && E.lsp->initialized && E.file_uri[0]) {
+    char *text = buffer_get_text(E.buf);
+    if (text) {
+      lsp_send_did_change(E.lsp, E.file_uri, text);
+      free(text);
+    }
+  }
+  E.lsp_dirty = false;
 }
 
 /* ── Request completion (auto-trigger) ──────────────────────── */
@@ -1227,18 +1420,305 @@ static void cmd_copy_selection(void *ctx) {
   if (end > tlen) end = tlen;
   sel_len = end - start;
 
-  /* Try xclip first, then xsel */
-  FILE *clip = popen("xclip -selection clipboard 2>/dev/null", "w");
-  if (!clip)
-    clip = popen("xsel --clipboard --input 2>/dev/null", "w");
-  if (clip) {
-    fwrite(text + start, 1, sel_len, clip);
-    pclose(clip);
+  if (clipboard_write(text + start, sel_len)) {
     render_set_status(&E.render, "Copied %zu chars to clipboard", sel_len);
   } else {
-    render_set_status(&E.render, "No clipboard tool found (install xclip or xsel)");
+    render_set_status(&E.render, "Clipboard unavailable (install wl-clipboard, xclip, or xsel)");
   }
   free(text);
+}
+
+static void cmd_paste_clipboard(void *ctx) {
+  (void)ctx;
+  char *paste = NULL;
+  size_t paste_len = 0;
+  if (!clipboard_read(&paste, &paste_len)) {
+    render_set_status(&E.render, "Clipboard unavailable or larger than 8 MiB");
+    return;
+  }
+  if (paste_len == 0) {
+    free(paste);
+    render_set_status(&E.render, "Clipboard is empty");
+    return;
+  }
+
+  if (E.extra_cursor_count > 0) {
+    if (E.selection_active) {
+      free(paste);
+      render_set_status(&E.render, "Clear the selection before multi-cursor paste");
+      return;
+    }
+    typedef struct { size_t offset; int cx, cy; bool primary; } PasteCursor;
+    PasteCursor cursors[17];
+    int count = 1;
+    cursors[0] = (PasteCursor){buffer_get_offset(E.buf, E.cx, E.cy), E.cx, E.cy, true};
+    for (int i = 0; i < E.extra_cursor_count && count < 17; i++) {
+      cursors[count++] = (PasteCursor){
+          buffer_get_offset(E.buf, E.extra_cx[i], E.extra_cy[i]),
+          E.extra_cx[i], E.extra_cy[i], false};
+    }
+    for (int i = 1; i < count; i++) {
+      PasteCursor value = cursors[i];
+      int j = i;
+      while (j > 0 && cursors[j - 1].offset < value.offset) {
+        cursors[j] = cursors[j - 1];
+        j--;
+      }
+      cursors[j] = value;
+    }
+    int unique = 0;
+    for (int i = 0; i < count; i++) {
+      if (unique == 0 || cursors[i].offset != cursors[unique - 1].offset)
+        cursors[unique++] = cursors[i];
+      else if (cursors[i].primary)
+        cursors[unique - 1] = cursors[i];
+    }
+    if (E.collab_active && paste_len > 512) {
+      free(paste);
+      render_set_status(&E.render, "Paste is too large for the current collaboration protocol");
+      return;
+    }
+    for (int i = 0; i < unique; i++) {
+      size_t pos = cursors[i].offset;
+      undo_record(&E.undo, UNDO_INSERT, pos, paste, paste_len,
+                  cursors[i].cx, cursors[i].cy);
+      buffer_insert(E.buf, pos, paste, paste_len);
+      send_collab_op((int)pos, true, paste, (int)paste_len);
+    }
+    int new_extra_x[16], new_extra_y[16], new_extra_count = 0;
+    for (int i = 0; i < unique; i++) {
+      size_t shifted = cursors[i].offset + paste_len * (size_t)(unique - i);
+      int row, col;
+      offset_to_rowcol(shifted, &row, &col);
+      if (cursors[i].primary) {
+        E.cx = col;
+        E.cy = row;
+      } else if (new_extra_count < 16) {
+        new_extra_x[new_extra_count] = col;
+        new_extra_y[new_extra_count] = row;
+        new_extra_count++;
+      }
+    }
+    for (int i = 0; i < new_extra_count; i++) {
+      E.extra_cx[i] = new_extra_x[i];
+      E.extra_cy[i] = new_extra_y[i];
+    }
+    E.extra_cursor_count = new_extra_count;
+    mark_modified();
+    E.render.full_redraw = true;
+    update_completion_on_edit();
+    render_set_status(&E.render, "Pasted at %d cursors", unique);
+    free(paste);
+    return;
+  }
+
+  size_t pos = buffer_get_offset(E.buf, E.cx, E.cy);
+  size_t old_len = 0;
+  char *old_text = NULL;
+  if (E.selection_active) {
+    size_t anchor = buffer_get_offset(E.buf, E.anchor_cx, E.anchor_cy);
+    size_t cursor = buffer_get_offset(E.buf, E.cx, E.cy);
+    pos = anchor < cursor ? anchor : cursor;
+    size_t end = anchor < cursor ? cursor : anchor;
+    char *whole = buffer_get_text(E.buf);
+    if (!whole) {
+      free(paste);
+      return;
+    }
+    size_t whole_len = strlen(whole);
+    if (end > whole_len) end = whole_len;
+    if (pos > end) pos = end;
+    old_len = end - pos;
+    old_text = malloc(old_len + 1);
+    if (!old_text) {
+      free(whole);
+      free(paste);
+      return;
+    }
+    memcpy(old_text, whole + pos, old_len);
+    old_text[old_len] = '\0';
+    free(whole);
+  }
+
+  /* Collaboration currently serializes one small edit per message. Refuse
+     oversized edits instead of silently desynchronizing a shared buffer. */
+  if (E.collab_active && (paste_len > 512 || old_len > 512)) {
+    free(old_text);
+    free(paste);
+    render_set_status(&E.render, "Paste is too large for the current collaboration protocol");
+    return;
+  }
+
+  int old_cx = E.cx, old_cy = E.cy;
+  if (E.selection_active) {
+    undo_record_replace(&E.undo, pos, old_text, old_len,
+                        paste, paste_len, old_cx, old_cy);
+    buffer_delete(E.buf, pos, old_len);
+    if (old_len) send_collab_op((int)pos, false, old_text, (int)old_len);
+  } else {
+    undo_record(&E.undo, UNDO_INSERT, pos, paste, paste_len, old_cx, old_cy);
+  }
+  buffer_insert(E.buf, pos, paste, paste_len);
+  send_collab_op((int)pos, true, paste, (int)paste_len);
+  offset_to_rowcol(pos + paste_len, &E.cy, &E.cx);
+  E.selection_active = false;
+  E.modal_visual_mode = false;
+  mark_modified();
+  E.render.full_redraw = true;
+  update_completion_on_edit();
+  render_set_status(&E.render, "Pasted %zu bytes", paste_len);
+  free(old_text);
+  free(paste);
+}
+
+static void cmd_delete_selection(void) {
+  if (!E.selection_active) return;
+  size_t anchor = buffer_get_offset(E.buf, E.anchor_cx, E.anchor_cy);
+  size_t cursor = buffer_get_offset(E.buf, E.cx, E.cy);
+  size_t start = anchor < cursor ? anchor : cursor;
+  size_t end = anchor < cursor ? cursor : anchor;
+  char *whole = buffer_get_text(E.buf);
+  if (!whole) return;
+  size_t whole_len = strlen(whole);
+  if (end > whole_len) end = whole_len;
+  if (start > end) start = end;
+  size_t len = end - start;
+  if (len == 0) {
+    free(whole);
+    E.selection_active = false;
+    E.modal_visual_mode = false;
+    return;
+  }
+  if (E.collab_active && len > 512) {
+    free(whole);
+    render_set_status(&E.render, "Selection is too large for the current collaboration protocol");
+    return;
+  }
+  char *deleted = malloc(len + 1);
+  if (!deleted) { free(whole); return; }
+  memcpy(deleted, whole + start, len);
+  deleted[len] = '\0';
+  undo_record(&E.undo, UNDO_DELETE, start, deleted, len, E.cx, E.cy);
+  buffer_delete(E.buf, start, len);
+  send_collab_op((int)start, false, deleted, (int)len);
+  offset_to_rowcol(start, &E.cy, &E.cx);
+  E.selection_active = false;
+  E.modal_visual_mode = false;
+  mark_modified();
+  E.render.full_redraw = true;
+  update_completion_on_edit();
+  render_set_status(&E.render, "Deleted selection");
+  free(deleted);
+  free(whole);
+}
+
+static bool modal_translate_key(int *key) {
+  if (!E.cfg.modal_editing) return false;
+  if (E.modal_insert_mode) {
+    if (*key != KEY_ESC) return false;
+    E.modal_insert_mode = false;
+    E.modal_visual_mode = false;
+    E.selection_active = false;
+    render_set_status(&E.render, "NORMAL mode");
+    E.render.full_redraw = true;
+    return true;
+  }
+
+  switch (*key) {
+    case KEY_ESC:
+      E.modal_visual_mode = false;
+      E.selection_active = false;
+      E.render.full_redraw = true;
+      render_set_status(&E.render, "NORMAL mode");
+      return true;
+    case 'i':
+      E.modal_insert_mode = true;
+      E.modal_visual_mode = false;
+      E.selection_active = false;
+      render_set_status(&E.render, "INSERT mode");
+      E.render.full_redraw = true;
+      return true;
+    case 'a': {
+      char *line = buffer_get_line(E.buf, E.cy);
+      if (line) {
+        size_t len = strlen(line);
+        if ((size_t)E.cx < len)
+          E.cx = (int)utf8_grapheme_next(line, len, (size_t)E.cx);
+        free(line);
+      }
+      E.modal_insert_mode = true;
+      E.modal_visual_mode = false;
+      E.selection_active = false;
+      render_set_status(&E.render, "INSERT mode");
+      E.render.full_redraw = true;
+      return true;
+    }
+    case 'I':
+      E.cx = 0;
+      E.modal_insert_mode = true;
+      E.modal_visual_mode = false;
+      E.selection_active = false;
+      render_set_status(&E.render, "INSERT mode");
+      return true;
+    case 'A':
+      E.cx = line_len(E.buf, E.cy);
+      E.modal_insert_mode = true;
+      E.modal_visual_mode = false;
+      E.selection_active = false;
+      render_set_status(&E.render, "INSERT mode");
+      return true;
+    case 'v':
+      E.modal_visual_mode = !E.modal_visual_mode;
+      E.selection_active = E.modal_visual_mode;
+      E.anchor_cx = E.cx;
+      E.anchor_cy = E.cy;
+      render_set_status(&E.render, E.modal_visual_mode ? "VISUAL mode" : "NORMAL mode");
+      E.render.full_redraw = true;
+      return true;
+    case 'h': *key = KEY_ARROW_LEFT; return false;
+    case 'j': *key = KEY_ARROW_DOWN; return false;
+    case 'k': *key = KEY_ARROW_UP; return false;
+    case 'l': *key = KEY_ARROW_RIGHT; return false;
+    case 'w': *key = KEY_WORD_RIGHT; return false;
+    case 'b': *key = KEY_WORD_LEFT; return false;
+    case '0': *key = KEY_HOME; return false;
+    case '$': *key = KEY_END; return false;
+    case 'x':
+      if (E.modal_visual_mode && E.selection_active) {
+        cmd_delete_selection();
+        return true;
+      }
+      *key = KEY_DELETE;
+      return false;
+    case 'u': *key = KEY_CTRL_Z; return false;
+    case 'y':
+      if (E.modal_visual_mode && E.selection_active) {
+        cmd_copy_selection(NULL);
+        E.selection_active = false;
+        E.modal_visual_mode = false;
+        E.render.full_redraw = true;
+        return true;
+      }
+      break;
+    case 'd':
+      if (E.modal_visual_mode && E.selection_active) {
+        cmd_delete_selection();
+        return true;
+      }
+      break;
+    case 'o':
+      E.cx = line_len(E.buf, E.cy);
+      E.modal_insert_mode = true;
+      E.modal_visual_mode = false;
+      E.selection_active = false;
+      *key = '\n';
+      return false;
+    default: break;
+  }
+
+  /* Normal mode never inserts printable text; unsupported commands are safe no-ops. */
+  if ((*key >= 32 && *key < 127) || *key >= KEY_UNICODE_BASE) return true;
+  return false;
 }
 
 /* ── Guild commands ──────────────────────────────────────────── */
@@ -1259,6 +1739,14 @@ static void cmd_toggle_guild(void *ctx) {
   } else {
     render_set_status(&E.render, "Guild panel closed");
   }
+}
+
+static void cmd_toggle_split(void *ctx) {
+  (void)ctx;
+  toggle_split_view();
+  render_set_status(&E.render, E.split_view
+                                 ? "Split view — Ctrl+W changes pane"
+                                 : "Split view closed");
 }
 
 static void cmd_guild_ping(void *ctx) {
@@ -1799,8 +2287,8 @@ static void render_guild_panel(void) {
     return;
 
   int panel_width = 35;
-  int panel_x = E.render.width - panel_width;
-  if (panel_x < 30)
+  int panel_x = E.render.viewport_col + E.render.width - panel_width;
+  if (E.render.width < panel_width + GUTTER_WIDTH)
     return;
 
   int panel_height = E.render.height - 1;
@@ -2027,7 +2515,7 @@ static void render_references_panel(void) {
 #define RPRINTF(...) blen += snprintf(buf + blen, sizeof(buf) - blen, __VA_ARGS__)
 
   RPRINTF("\x1b[s"); // Save cursor position
-  RPRINTF("\x1b[%d;1H", panel_row);
+  RPRINTF("\x1b[%d;%dH", panel_row, E.render.viewport_col + 1);
   RPRINTF("\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um\x1b[1m", t->accent.r, t->accent.g, t->accent.b, t->gutter_bg.r, t->gutter_bg.g, t->gutter_bg.b);
   RPRINTF("%s", header_buf);
   for (int x = header_len; x < width; x++) {
@@ -2039,7 +2527,7 @@ static void render_references_panel(void) {
   for (int r = 0; r < visible_rows; r++) {
     int ref_idx = refs_scroll + r;
     int screen_row = panel_row + 1 + r;
-    RPRINTF("\x1b[%d;1H", screen_row);
+    RPRINTF("\x1b[%d;%dH", screen_row, E.render.viewport_col + 1);
 
     if (ref_idx < total_refs) {
       LSPReferenceLocation *loc = &E.lsp->references.locations[ref_idx];
@@ -2167,6 +2655,7 @@ static void render_hover(void) {
     screen_col = E.render.width - popup_width - 1;
   if (screen_col < 1)
     screen_col = 1;
+  screen_col += E.render.viewport_col;
 
   ThemeColor bg, fg, border;
   if (E.render.theme) {
@@ -2318,7 +2807,8 @@ static void render_welcome_screen(void) {
     int pad_left = (w - text_len) / 2;
     if (pad_left < GUTTER_WIDTH + 2) pad_left = GUTTER_WIDTH + 2;
 
-    WPRINTF("\x1b[%d;%dH", start_row + i, pad_left);
+    WPRINTF("\x1b[%d;%dH", start_row + i,
+            pad_left + E.render.viewport_col);
 
     /* Color: title in accent+bold, shortcuts in fg, separators dim */
     if (i == 1) {
@@ -2464,7 +2954,7 @@ static void multi_cursor_backspace(void) {
             if (tcs[k].cx > 0) {
                 char *ln = buffer_get_line(E.buf, tcs[k].cy);
                 size_t len = ln ? strlen(ln) : 0;
-                size_t prev = ln ? utf8_prev(ln, len, (size_t)tcs[k].cx) : (size_t)tcs[k].cx - 1;
+                size_t prev = ln ? utf8_grapheme_prev(ln, len, (size_t)tcs[k].cx) : (size_t)tcs[k].cx - 1;
                 deleted_len = (size_t)tcs[k].cx - prev;
                 delete_pos = pos - deleted_len;
                 if (ln && deleted_len <= sizeof(deleted_text))
@@ -2546,7 +3036,7 @@ static void multi_cursor_delete(void) {
             char *ln = buffer_get_line(E.buf, tcs[k].cy);
             int ll = ln ? (int)strlen(ln) : 0;
             if (ln && tcs[k].cx < ll) {
-                size_t next = utf8_next(ln, (size_t)ll, (size_t)tcs[k].cx);
+                size_t next = utf8_grapheme_next(ln, (size_t)ll, (size_t)tcs[k].cx);
                 deleted_len = next - (size_t)tcs[k].cx;
                 if (deleted_len <= sizeof(deleted_text))
                     memcpy(deleted_text, ln + tcs[k].cx, deleted_len);
@@ -2791,12 +3281,21 @@ int main(int argc, char **argv) {
   /* Register initial buffer in multi-buffer list */
   add_buffer(E.buf, E.filepath);
   E.active_buf = 0;
+  E.pane_buffer[0] = 0;
+  E.pane_buffer[1] = 0;
+  E.active_pane = 0;
+  E.terminal_cols = term_cols;
 
   ui_init(&E.ui, term_cols, term_rows);
   ui_register_builtins(&E.ui);
   render_init(&E.render, term_cols, term_rows);
+  ui_init(&E.split_ui, term_cols / 2, term_rows);
+  ui_register_builtins(&E.split_ui);
+  render_init(&E.split_render, term_cols / 2, term_rows);
   render_set_theme(&E.render, &E.theme);
+  render_set_theme(&E.split_render, &E.theme);
   E.render.cfg = &E.cfg;
+  E.split_render.cfg = &E.cfg;
   E.render.lsp = (struct LSPClient *)E.lsp;
 
   /* ── Initialize undo ──────────────────────────────────── */
@@ -2836,6 +3335,7 @@ int main(int argc, char **argv) {
   /* ── Initialize ForgeScript VM ────────────────────────── */
   fs_vm_init(&E.scripts);
   fs_vm_set_shell_enabled(&E.scripts, E.cfg.scripts_allow_shell);
+  fs_vm_set_wrap_callback(&E.scripts, script_wrap_selection, NULL);
   {
     char script_dir[1024];
     const char *home = getenv("HOME");
@@ -2899,6 +3399,10 @@ int main(int argc, char **argv) {
                       cmd_show_hover, NULL);
   palette_add_command(&E.palette, "Copy Selection", "Copy selected text to clipboard", "",
                       cmd_copy_selection, NULL);
+  palette_add_command(&E.palette, "Paste Clipboard", "Insert clipboard text", "Ctrl+V",
+                      cmd_paste_clipboard, NULL);
+  palette_add_command(&E.palette, "Toggle Split View", "Show two editor panes",
+                      "Ctrl+\\", cmd_toggle_split, NULL);
 
   /* ── Start/reuse the language server for this workspace ── */
   E.lsp_session_count = 0;
@@ -2946,10 +3450,10 @@ int main(int argc, char **argv) {
     if (g_resized) {
       g_resized = 0;
       if (input_get_term_size(&term_rows, &term_cols) == 0) {
-        render_resize(&E.render, term_cols, term_rows);
-        render_set_theme(&E.render, &E.theme);
-        ui_resize(&E.ui, term_cols, term_rows);
-        update_layout();
+        E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
+        E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
+        configure_render_views(term_rows, term_cols);
+        restore_pane_scrolls();
       }
     }
 
@@ -3103,22 +3607,80 @@ int main(int argc, char **argv) {
       E.render.extra_cy[i] = E.extra_cy[i];
     }
     E.render.selection_active = E.selection_active;
+    E.render.modal_editing = E.cfg.modal_editing;
+    E.render.insert_mode = E.modal_insert_mode;
+    E.render.visual_mode = E.modal_visual_mode;
     E.render.sel_anchor_cx = E.anchor_cx;
     E.render.sel_anchor_cy = E.anchor_cy;
     E.render.sel_cursor_cx = E.cx;
     E.render.sel_cursor_cy = E.cy;
+    if (E.split_view) {
+      int other_pane = 1 - E.active_pane;
+      int other_idx = E.pane_buffer[other_pane];
+      if (other_idx < 0 || other_idx >= E.buffer_count) other_idx = E.active_buf;
+      BufferEntry *other = &E.buffers[other_idx];
+      E.pane_buffer[E.active_pane] = E.active_buf;
+      E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
+      E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
+      E.split_render.scroll_row = E.pane_scroll_row[other_pane];
+      E.split_render.scroll_col = E.pane_scroll_col[other_pane];
+      E.split_render.theme = &E.theme;
+      E.split_render.cfg = &E.cfg;
+      E.split_render.git = &other->git;
+      E.split_render.lsp = other->lsp_session >= 0 &&
+                           other->lsp_session < E.lsp_session_count
+                               ? E.lsp_sessions[other->lsp_session].client : NULL;
+      E.split_render.tab_count = E.buffer_count;
+      E.split_render.active_tab = other_idx;
+      for (int t = 0; t < E.buffer_count && t < 32; t++)
+        snprintf(E.split_render.tab_names[t], 64, "%s", E.render.tab_names[t]);
+      snprintf(E.split_render.status_msg, sizeof(E.split_render.status_msg), "%s",
+               E.render.status_msg);
+      E.split_render.diag_count = other_idx == E.active_buf ? E.render.diag_count : 0;
+      if (other_idx == E.active_buf && E.render.diag_count > 0)
+        memcpy(E.split_render.diagnostics, E.render.diagnostics,
+               (size_t)E.render.diag_count * sizeof(E.render.diagnostics[0]));
+      E.split_render.selection_active = other_idx == E.active_buf && E.selection_active;
+      E.split_render.sel_anchor_cx = E.anchor_cx;
+      E.split_render.sel_anchor_cy = E.anchor_cy;
+      E.split_render.sel_cursor_cx = E.cx;
+      E.split_render.sel_cursor_cy = E.cy;
+      E.split_render.modal_editing = E.cfg.modal_editing;
+      E.split_render.insert_mode = E.modal_insert_mode;
+      E.split_render.visual_mode = other_idx == E.active_buf && E.modal_visual_mode;
+      E.split_render.collab_active = other_idx == E.active_buf && E.collab_active;
+      E.split_render.collab_peer_cursor_line = E.collab_peer_cursor_line;
+      E.split_render.collab_peer_cursor_col = E.collab_peer_cursor_col;
+      if (other_idx == E.active_buf) {
+        render_frame(&E.split_render, other->buf, &E.split_ui, E.cx, E.cy);
+      } else {
+        render_frame(&E.split_render, other->buf, &E.split_ui, other->cx, other->cy);
+      }
+      E.pane_scroll_row[other_pane] = E.split_render.scroll_row;
+      E.pane_scroll_col[other_pane] = E.split_render.scroll_col;
+      int divider_col = (term_cols - 1) / 2 + 1;
+      for (int row = 1; row <= term_rows; row++) {
+        char divider[64];
+        int n = snprintf(divider, sizeof(divider), "\x1b[%d;%dH\x1b[90m│\x1b[0m",
+                         row, divider_col);
+        if (n > 0) (void)write(STDOUT_FILENO, divider, (size_t)n);
+      }
+    }
     render_frame(&E.render, E.buf, &E.ui, E.cx, E.cy);
 
     /* Render overlays */
     if (E.completion.visible) {
       int screen_row = E.cy - E.render.scroll_row + 1;
       int screen_col = cursor_display_col() - E.render.scroll_col + GUTTER_WIDTH + 2;
+      screen_col += E.render.viewport_col;
       completion_render(&E.completion, &E.theme, screen_row, screen_col,
                         E.render.width, E.render.height);
     }
 
     if (E.palette.visible) {
-      palette_render(&E.palette, &E.theme, E.render.width, E.render.height);
+      palette_render(&E.palette, &E.theme,
+                     E.split_view ? E.terminal_cols : E.render.width,
+                     E.render.height);
     }
 
     if (E.show_hover) {
@@ -3269,6 +3831,10 @@ int main(int argc, char **argv) {
       }
       /* Other keys: fall through to normal handling, but update filter */
     }
+
+    /* ForgeScript key bindings run on an active selection. A matching script
+       consumes the key so editor commands do not also modify the document. */
+    if (fire_selected_script_key(key)) continue;
 
     /* ── References panel keys ───────────────────────── */
     if (E.refs_panel_visible) {
@@ -3459,9 +4025,34 @@ int main(int argc, char **argv) {
 
     /* ── Ctrl+C: show quit hint ──────────────────────── */
     if (key == KEY_CTRL_C) {
+      if (E.selection_active) {
+        cmd_copy_selection(NULL);
+        E.selection_active = false;
+        E.modal_visual_mode = false;
+        E.render.full_redraw = true;
+        continue;
+      }
       render_set_status(&E.render, E.modified
                                        ? "Ctrl+Q to quit (unsaved changes!)"
                                        : "Ctrl+Q to quit");
+      continue;
+    }
+
+    /* ── Ctrl+V: paste system clipboard ──────────────── */
+    if (key == KEY_CTRL_V) {
+      cmd_paste_clipboard(NULL);
+      continue;
+    }
+
+    if (modal_translate_key(&key)) continue;
+
+    if (key == KEY_CTRL_BACKSLASH) {
+      cmd_toggle_split(NULL);
+      continue;
+    }
+    if (key == KEY_CTRL_W && E.split_view) {
+      focus_other_pane();
+      render_set_status(&E.render, "Pane %d", E.active_pane + 1);
       continue;
     }
 
@@ -3471,8 +4062,12 @@ int main(int argc, char **argv) {
       if (e) {
         if (e->type == UNDO_INSERT)
           buffer_delete(E.buf, e->pos, e->len);
-        else
+        else if (e->type == UNDO_DELETE)
           buffer_insert(E.buf, e->pos, e->text, e->len);
+        else {
+          buffer_delete(E.buf, e->pos, e->replacement_len);
+          buffer_insert(E.buf, e->pos, e->text, e->len);
+        }
         E.cx = e->cx;
         E.cy = e->cy;
         clamp_cx(&E.cx, E.cy);
@@ -3492,8 +4087,12 @@ int main(int argc, char **argv) {
       if (e) {
         if (e->type == UNDO_INSERT)
           buffer_insert(E.buf, e->pos, e->text, e->len);
-        else
+        else if (e->type == UNDO_DELETE)
           buffer_delete(E.buf, e->pos, e->len);
+        else {
+          buffer_delete(E.buf, e->pos, e->len);
+          buffer_insert(E.buf, e->pos, e->replacement, e->replacement_len);
+        }
         E.cx = e->cx;
         E.cy = e->cy;
         clamp_cx(&E.cx, E.cy);
@@ -3628,6 +4227,13 @@ int main(int argc, char **argv) {
     }
 
     /* ── Mouse events ────────────────────────────────── */
+    if (E.split_view && (key == KEY_MOUSE_LEFT || key == KEY_ALT_MOUSE_LEFT ||
+                         key == KEY_MOUSE_SCROLL_UP || key == KEY_MOUSE_SCROLL_DOWN)) {
+      int right_start = (E.terminal_cols - 1) / 2 + 1;
+      int clicked_pane = g_mouse_x < right_start ? 0 : 1;
+      if (clicked_pane != E.active_pane) focus_other_pane();
+      if (clicked_pane == 1) g_mouse_x -= right_start;
+    }
     if (key == KEY_MOUSE_LEFT) {
       /* Click to position cursor — account for tab bar offset */
       int tab_offset = (E.buffer_count > 1) ? 1 : 0;
@@ -3770,14 +4376,14 @@ int main(int argc, char **argv) {
       } else if (key == KEY_SHIFT_LEFT) {
         if (E.cx > 0) {
           char *line = buffer_get_line(E.buf, E.cy);
-          if (line) { E.cx = (int)utf8_prev(line, strlen(line), (size_t)E.cx); free(line); }
+          if (line) { E.cx = (int)utf8_grapheme_prev(line, strlen(line), (size_t)E.cx); free(line); }
         }
         else if (E.cy > 0) { E.cy--; E.cx = line_len(E.buf, E.cy); }
       } else if (key == KEY_SHIFT_RIGHT) {
         int ll = line_len(E.buf, E.cy);
         if (E.cx < ll) {
           char *line = buffer_get_line(E.buf, E.cy);
-          if (line) { E.cx = (int)utf8_next(line, strlen(line), (size_t)E.cx); free(line); }
+          if (line) { E.cx = (int)utf8_grapheme_next(line, strlen(line), (size_t)E.cx); free(line); }
         }
         else { size_t lc = buffer_line_count(E.buf); if ((size_t)E.cy < lc - 1) { E.cy++; E.cx = 0; } }
       }
@@ -3786,7 +4392,7 @@ int main(int argc, char **argv) {
     }
 
     /* ── Deactivate selection on non-selection keys ──── */
-    if (E.selection_active) {
+    if (E.selection_active && !E.modal_visual_mode) {
       /* Ctrl+C copies selection instead of deactivating */
       if (key == KEY_CTRL_C) {
         cmd_copy_selection(NULL);
@@ -3880,12 +4486,12 @@ int main(int argc, char **argv) {
         if (!line)
           continue;
         size_t line_bytes = strlen(line);
-        int x = (int)utf8_prev(line, line_bytes, (size_t)E.cx);
-        while (x > 0 && !is_word_char(line[x]))
-          x = (int)utf8_prev(line, line_bytes, (size_t)x);
+        int x = (int)utf8_grapheme_prev(line, line_bytes, (size_t)E.cx);
+        while (x > 0 && !is_word_at(line, line_bytes, (size_t)x))
+          x = (int)utf8_grapheme_prev(line, line_bytes, (size_t)x);
         while (x > 0) {
-          int prev = (int)utf8_prev(line, line_bytes, (size_t)x);
-          if (!is_word_char(line[prev])) break;
+          int prev = (int)utf8_grapheme_prev(line, line_bytes, (size_t)x);
+          if (!is_word_at(line, line_bytes, (size_t)prev)) break;
           x = prev;
         }
         int del_len = E.cx - x;
@@ -3944,7 +4550,7 @@ int main(int argc, char **argv) {
     } else if (key == KEY_ARROW_LEFT) {
       if (E.cx > 0) {
         char *line = buffer_get_line(E.buf, E.cy);
-        if (line) { E.cx = (int)utf8_prev(line, strlen(line), (size_t)E.cx); free(line); }
+        if (line) { E.cx = (int)utf8_grapheme_prev(line, strlen(line), (size_t)E.cx); free(line); }
       } else if (E.cy > 0) {
         E.cy--;
         E.cx = line_len(E.buf, E.cy);
@@ -3954,7 +4560,7 @@ int main(int argc, char **argv) {
       int ll = line_len(E.buf, E.cy);
       if (E.cx < ll) {
         char *line = buffer_get_line(E.buf, E.cy);
-        if (line) { E.cx = (int)utf8_next(line, strlen(line), (size_t)E.cx); free(line); }
+        if (line) { E.cx = (int)utf8_grapheme_next(line, strlen(line), (size_t)E.cx); free(line); }
       } else {
         size_t lc = buffer_line_count(E.buf);
         if ((size_t)E.cy < lc - 1) {
@@ -4053,7 +4659,7 @@ int main(int argc, char **argv) {
           if (E.cx > 0) {
             char *ln = buffer_get_line(E.buf, E.cy);
             size_t line_len_bytes = ln ? strlen(ln) : 0;
-            size_t prev = ln ? utf8_prev(ln, line_len_bytes, (size_t)E.cx) : (size_t)E.cx - 1;
+            size_t prev = ln ? utf8_grapheme_prev(ln, line_len_bytes, (size_t)E.cx) : (size_t)E.cx - 1;
             deleted_len = (size_t)E.cx - prev;
             if (ln && deleted_len <= sizeof(deleted_text))
               memcpy(deleted_text, ln + prev, deleted_len);
@@ -4106,7 +4712,7 @@ int main(int argc, char **argv) {
           char *ln = buffer_get_line(E.buf, E.cy);
           int ll = ln ? (int)strlen(ln) : 0;
           if (ln && E.cx < ll) {
-            size_t next = utf8_next(ln, (size_t)ll, (size_t)E.cx);
+            size_t next = utf8_grapheme_next(ln, (size_t)ll, (size_t)E.cx);
             deleted_len = next - (size_t)E.cx;
             if (deleted_len <= sizeof(deleted_text))
               memcpy(deleted_text, ln + E.cx, deleted_len);
@@ -4244,6 +4850,7 @@ int main(int argc, char **argv) {
   (void)write(STDOUT_FILENO, "\x1b[0m", 4);       /* reset colors */
 
   render_free(&E.render);
+  render_free(&E.split_render);
 
   /* Free all open buffers and their undo stacks */
   save_active_buffer();

@@ -8,7 +8,8 @@
 
 typedef enum {
     UNDO_INSERT,     /* text was inserted — undo = delete it */
-    UNDO_DELETE      /* text was deleted  — undo = re-insert it */
+    UNDO_DELETE,     /* text was deleted  — undo = re-insert it */
+    UNDO_REPLACE     /* text was replaced — stores old and replacement text */
 } UndoType;
 
 /* ── Single undo entry ──────────────────────────────────────── */
@@ -20,6 +21,8 @@ struct UndoEntry {
     size_t            pos;       /* byte position in document */
     char             *text;      /* the text that was inserted or deleted */
     size_t            len;       /* length of text */
+    char             *replacement;
+    size_t            replacement_len;
     int               cx, cy;    /* cursor position before the operation */
     struct UndoEntry *children[8];
     int               child_count;
@@ -46,6 +49,10 @@ void undo_free(UndoStack *u);
    Calling this after an undo discards the redo history. */
 void undo_record(UndoStack *u, UndoType type, size_t pos,
                  const char *text, size_t len, int cx, int cy);
+void undo_record_replace(UndoStack *u, size_t pos,
+                         const char *old_text, size_t old_len,
+                         const char *new_text, size_t new_len,
+                         int cx, int cy);
 
 /* Try to merge with the previous entry (e.g. consecutive single-char inserts).
    Returns true if merged, false if a new entry was needed. */

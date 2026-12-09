@@ -494,7 +494,7 @@ async fn process_encrypted(
         Err(_) => return false,
     };
     *assembly = None;
-    dispatch_peer_message(runtime, body).await
+    dispatch_peer_message(runtime, body, handle).await
 }
 
 async fn process_chunk(
@@ -531,7 +531,7 @@ async fn process_chunk(
     let Some(body) = body else {
         return false;
     };
-    dispatch_peer_message(runtime, body).await
+    dispatch_peer_message(runtime, body, handle).await
 }
 
 fn accept_chunk(
@@ -580,11 +580,15 @@ fn accept_chunk(
     Ok(Some(complete))
 }
 
-async fn dispatch_peer_message(runtime: &PeerRuntime, body: Vec<u8>) -> bool {
+async fn dispatch_peer_message(
+    runtime: &PeerRuntime,
+    body: Vec<u8>,
+    authenticated_peer: &str,
+) -> bool {
     let Ok(message) = serde_json::from_slice::<PeerMsg>(&body) else {
         return false;
     };
-    crate::peer::handle_peer_msg(message, runtime).await;
+    crate::peer::handle_peer_msg(message, runtime, authenticated_peer).await;
     true
 }
 

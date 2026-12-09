@@ -10,6 +10,7 @@
  */
 
 #include "../core/buffer.h"
+#include "../core/clipboard.h"
 #include "../core/undo.h"
 #include "../core/arena.h"
 #include "../core/forgescript.h"
@@ -17,6 +18,7 @@
 #include "../core/render.h"
 #include "../core/lsp.h"
 #include "../core/utf8.h"
+#include "../core/config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +33,9 @@
 static int tests_run    = 0;
 static int tests_passed = 0;
 static int tests_failed = 0;
+static int tests_skipped = 0;
+
+static void write_temp_file(const char *path, const char *content);
 
 #define ANSI_GREEN  "\033[32m"
 #define ANSI_RED    "\033[31m"
@@ -41,9 +46,11 @@ static int tests_failed = 0;
     tests_run++; \
     printf("  %-50s ", #fn); \
     fflush(stdout); \
+    int _failed_before = tests_failed; \
+    int _skipped_before = tests_skipped; \
     fn(); \
-    tests_passed++; \
-    printf(ANSI_GREEN "PASS" ANSI_RESET "\n"); \
+    if (tests_skipped != _skipped_before) { } \
+    else if (tests_failed == _failed_before) { tests_passed++; printf(ANSI_GREEN "PASS" ANSI_RESET "\n"); } \
 } while(0)
 
 /* If a test fails via ASSERT, longjmp would be complex in C.
@@ -54,7 +61,6 @@ static int tests_failed = 0;
     if (!(cond)) { \
         printf(ANSI_RED "FAIL" ANSI_RESET " — %s\n", msg); \
         tests_failed++; \
-        tests_passed--; /* undo the pre-increment in RUN_TEST */ \
         return; \
     } \
 } while(0)
@@ -65,7 +71,7 @@ static int tests_failed = 0;
         printf(ANSI_RED "FAIL" ANSI_RESET \
                " — expected %ld, got %ld (%s:%d)\n", \
                _b, _a, __FILE__, __LINE__); \
-        tests_failed++; tests_passed--; return; \
+        tests_failed++; return; \
     } \
 } while(0)
 
@@ -76,7 +82,7 @@ static int tests_failed = 0;
                " — expected \"%s\", got \"%s\" (%s:%d)\n", \
                _b ? _b : "(null)", _a ? _a : "(null)", \
                __FILE__, __LINE__); \
-        tests_failed++; tests_passed--; return; \
+        tests_failed++; return; \
     } \
 } while(0)
 
@@ -84,7 +90,7 @@ static int tests_failed = 0;
     if ((ptr) == NULL) { \
         printf(ANSI_RED "FAIL" ANSI_RESET \
                " — unexpected NULL (%s:%d)\n", __FILE__, __LINE__); \
-        tests_failed++; tests_passed--; return; \
+        tests_failed++; return; \
     } \
 } while(0)
 
@@ -243,6 +249,31 @@ static void test_lsp_uri_escapes_path_bytes(void) {
     ASSERT_EQ_STR(uri, "file:///tmp/Forge%20files/a%23b%25.c");
 }
 
+static void test_lsp_did_change_keeps_document_identity(void) {
+    int fds[2];
+    ASSERT_EQ_INT(pipe(fds), 0);
+    LSPClient client = {0};
+    client.running = true;
+    client.stdin_fd = fds[1];
+    lsp_send_did_change(&client, "file:///tmp/old.c", "int old_value = 2;\n");
+    close(fds[1]);
+    char frame[4096];
+    size_t total = 0;
+    ssize_t got;
+    while (total < sizeof(frame) - 1 &&
+           (got = read(fds[0], frame + total, sizeof(frame) - 1 - total)) > 0)
+        total += (size_t)got;
+    close(fds[0]);
+    ASSERT_NOT_NULL(total > 0 ? frame : NULL);
+    frame[total] = '\0';
+    CHECK(strstr(frame, "textDocument/didChange") != NULL,
+          "didChange notification should be emitted");
+    CHECK(strstr(frame, "file:///tmp/old.c") != NULL,
+          "pending change must retain the old document URI");
+    CHECK(strstr(frame, "int old_value = 2;\\n") != NULL,
+          "didChange must include the pending buffer text");
+}
+
 static void test_utf8_decode_and_display_columns(void) {
     const char text[] = "A界e\xCC\x81🙂Z";
     size_t len = sizeof(text) - 1;
@@ -267,6 +298,68 @@ static void test_utf8_decode_and_display_columns(void) {
     ASSERT_EQ_INT(cp, 0xfffd);
 }
 
+static void test_utf8_grapheme_navigation_and_width(void) {
+    const char combining[] = "e\xcc\x81x";
+    size_t combining_len = sizeof(combining) - 1;
+    ASSERT_EQ_INT(utf8_grapheme_next(combining, combining_len, 0), 3);
+    ASSERT_EQ_INT(utf8_grapheme_prev(combining, combining_len, 3), 0);
+    ASSERT_EQ_INT(utf8_display_width(combining, combining_len), 2);
+
+    const char emoji_zwj[] = "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb";
+    size_t emoji_len = sizeof(emoji_zwj) - 1;
+    ASSERT_EQ_INT(utf8_grapheme_next(emoji_zwj, emoji_len, 0), emoji_len);
+    ASSERT_EQ_INT(utf8_grapheme_prev(emoji_zwj, emoji_len, emoji_len), 0);
+    ASSERT_EQ_INT(utf8_grapheme_width(emoji_zwj, emoji_len, 0), 2);
+
+    const char flag[] = "\xf0\x9f\x87\xba\xf0\x9f\x87\xb8";
+    size_t flag_len = sizeof(flag) - 1;
+    ASSERT_EQ_INT(utf8_grapheme_next(flag, flag_len, 0), flag_len);
+    ASSERT_EQ_INT(utf8_grapheme_width(flag, flag_len, 0), 2);
+
+    const char unicode_word[] = "na\xc3\xafve\xe3\x81\x82!";
+    size_t word_len = sizeof(unicode_word) - 1;
+    CHECK(utf8_is_word_at(unicode_word, word_len, 2),
+          "letters outside ASCII should count as word characters");
+    CHECK(utf8_is_word_at(unicode_word, word_len, 6),
+          "CJK letters should count as word characters");
+    CHECK(!utf8_is_word_at(unicode_word, word_len, word_len - 1),
+          "punctuation should be a word boundary");
+}
+
+static void test_clipboard_normalizes_line_endings(void) {
+    const char input[] = "one\r\ntwo\rthree\n";
+    char *normalized = NULL;
+    size_t len = 0;
+    bool ok = clipboard_normalize(input, sizeof(input) - 1, &normalized, &len);
+    CHECK(ok, "clipboard text should normalize");
+    ASSERT_EQ_STR(normalized, "one\ntwo\nthree\n");
+    ASSERT_EQ_INT(len, strlen("one\ntwo\nthree\n"));
+    free(normalized);
+
+    const char binary[] = {'a', '\0', 'b'};
+    CHECK(!clipboard_normalize(binary, sizeof(binary), &normalized, &len),
+          "clipboard text with NUL bytes must be rejected");
+}
+
+static void test_config_bottombar_visibility_is_independent(void) {
+    const char *path = "/tmp/test_forge_layout.toml";
+    write_temp_file(path, "[ui.slots.bottombar]\nvisible = false\n");
+    ForgeConfig cfg;
+    config_default(&cfg);
+    CHECK(!cfg.modal_editing, "modal editing should stay opt-in");
+    CHECK(cfg.git_timeline, "git timeline defaults should be enabled");
+    CHECK(config_load(&cfg, path) == 0, "layout config should load");
+    CHECK(!cfg.bottombar_visible, "bottom bar visibility should be configurable");
+    CHECK(cfg.git_timeline, "bottom bar visibility must not overwrite git settings");
+    remove(path);
+
+    write_temp_file(path, "[editor]\nmodal = true\n");
+    config_default(&cfg);
+    CHECK(config_load(&cfg, path) == 0, "modal config should load");
+    CHECK(cfg.modal_editing, "modal setting should be configurable");
+    remove(path);
+}
+
 static char worker_insert_result[1025];
 
 static void capture_worker_insert(const char *text, size_t len) {
@@ -276,6 +369,11 @@ static void capture_worker_insert(const char *text, size_t len) {
 }
 
 static void test_plugin_worker_event_and_notify(void) {
+    if (!plugin_worker_sandbox_available()) {
+        puts("SKIP — Bubblewrap namespaces are unavailable in this environment");
+        tests_skipped++;
+        return;
+    }
     char dir[] = "/tmp/forge-worker-test-XXXXXX";
     ASSERT_NOT_NULL(mkdtemp(dir));
     const char *old_xdg_value = getenv("XDG_CONFIG_HOME");
@@ -439,6 +537,19 @@ static void test_undo_redo(void) {
     undo_free(&u);
 }
 
+static void test_undo_replace_is_one_operation(void) {
+    UndoStack u;
+    undo_init(&u);
+    undo_record_replace(&u, 4, "word", 4, "**word**", 8, 8, 0);
+    UndoEntry *entry = undo_pop(&u);
+    ASSERT_NOT_NULL(entry);
+    ASSERT_EQ_INT(entry->type, UNDO_REPLACE);
+    ASSERT_EQ_STR(entry->text, "word");
+    ASSERT_EQ_STR(entry->replacement, "**word**");
+    ASSERT_NOT_NULL(undo_redo(&u));
+    undo_free(&u);
+}
+
 static void test_undo_branch(void) {
     UndoStack u;
     undo_init(&u);
@@ -589,6 +700,30 @@ static void test_forgescript_on_keypress(void) {
     fs_vm_free(&vm);
 }
 
+static char wrapped_selection[256];
+static void capture_wrap_selection(void *ctx, const char *prefix,
+                                   const char *suffix) {
+    (void)ctx;
+    snprintf(wrapped_selection, sizeof(wrapped_selection), "%s%s%s",
+             prefix, "selected", suffix);
+}
+
+static void test_forgescript_wrap_selection(void) {
+    ForgeScriptVM vm;
+    fs_vm_init(&vm);
+    fs_vm_set_wrap_callback(&vm, capture_wrap_selection, NULL);
+    const char *path = "/tmp/test_wrap_selection.fs";
+    write_temp_file(path,
+        "on keypress Ctrl+X {\n    wrap selection with \"**\" and \"**\"\n}\n");
+    CHECK(fs_vm_load_script(&vm, path), "failed to load wrap script");
+    wrapped_selection[0] = '\0';
+    fs_vm_set_context(&vm, NULL, "selected");
+    CHECK(fs_vm_fire_keypress(&vm, "Ctrl+X"), "matching script key should be handled");
+    ASSERT_EQ_STR(wrapped_selection, "**selected**");
+    remove(path);
+    fs_vm_free(&vm);
+}
+
 static void test_forgescript_syntax_error(void) {
     ForgeScriptVM vm;
     fs_vm_init(&vm);
@@ -669,7 +804,11 @@ int main(void) {
     RUN_TEST(test_buffer_get_offset);
     RUN_TEST(test_buffer_tree_line_index_and_range);
     RUN_TEST(test_lsp_uri_escapes_path_bytes);
+    RUN_TEST(test_lsp_did_change_keeps_document_identity);
     RUN_TEST(test_utf8_decode_and_display_columns);
+    RUN_TEST(test_utf8_grapheme_navigation_and_width);
+    RUN_TEST(test_clipboard_normalizes_line_endings);
+    RUN_TEST(test_config_bottombar_visibility_is_independent);
     RUN_TEST(test_plugin_worker_event_and_notify);
     RUN_TEST(test_buffer_total_len);
     RUN_TEST(test_buffer_large_insert);
@@ -681,6 +820,7 @@ int main(void) {
     RUN_TEST(test_undo_insert_then_undo);
     RUN_TEST(test_undo_delete_then_undo);
     RUN_TEST(test_undo_redo);
+    RUN_TEST(test_undo_replace_is_one_operation);
     RUN_TEST(test_undo_branch);
     RUN_TEST(test_undo_merge_consecutive);
     RUN_TEST(test_undo_multiple_operations);
@@ -693,6 +833,7 @@ int main(void) {
     printf("\n" ANSI_BOLD "── ForgeScript VM Tests ──" ANSI_RESET "\n");
     RUN_TEST(test_forgescript_on_save);
     RUN_TEST(test_forgescript_on_keypress);
+    RUN_TEST(test_forgescript_wrap_selection);
     RUN_TEST(test_forgescript_syntax_error);
     RUN_TEST(test_forgescript_nonexistent_file);
     RUN_TEST(test_forgescript_two_scripts);
@@ -701,6 +842,8 @@ int main(void) {
     printf("\n" ANSI_BOLD "════════════════════════════════════" ANSI_RESET "\n");
     printf("  Total:  %d\n", tests_run);
     printf("  " ANSI_GREEN "Passed: %d" ANSI_RESET "\n", tests_passed);
+    if (tests_skipped > 0)
+        printf("  Skipped: %d\n", tests_skipped);
     if (tests_failed > 0)
         printf("  " ANSI_RED "Failed: %d" ANSI_RESET "\n", tests_failed);
     printf(ANSI_BOLD "════════════════════════════════════" ANSI_RESET "\n\n");

@@ -20,8 +20,11 @@ use tokio::sync::{broadcast, Mutex, Semaphore};
 use tokio::time::{timeout, Duration};
 
 const MAX_PLAIN_FRAME: usize = 128 * 1024;
-const MAX_ENCRYPTED_FRAME: usize = 64 * 1024 * 1024;
-const PROTOCOL_VERSION: u16 = 2;
+const MAX_ENCRYPTED_FRAME: usize = 2 * 1024 * 1024;
+const MAX_SHARED_FILE_BYTES: usize = 700 * 1024;
+const MAX_SHARED_FILE_B64: usize = ((MAX_SHARED_FILE_BYTES + 2) / 3) * 4;
+const MAX_COLLAB_TEXT_BYTES: usize = 700 * 1024;
+const PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Clone)]
 pub struct PeerRuntime {
@@ -447,24 +450,47 @@ async fn handle_inbound(
         );
     }
 
-    let session = runtime.identity.session_with_ephemeral(
+    let mut session = runtime.identity.session_with_ephemeral(
         &remote.public_key_b64,
         &ephemeral_secret,
         &remote.ephemeral_key_b64,
     )?;
-
-    loop {
-        let frame: EncryptedFrame = match read_json(&mut stream, MAX_ENCRYPTED_FRAME).await {
-            Ok(frame) => frame,
-            Err(_) => return Ok(()),
-        };
-        let body = session.decrypt(&frame)?;
-        let msg: PeerMsg = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-        handle_peer_msg(msg, &runtime).await;
-    }
+    let frame: EncryptedFrame = timeout(
+        Duration::from_secs(30),
+        read_json(&mut stream, MAX_ENCRYPTED_FRAME),
+    )
+    .await
+    .map_err(|_| "encrypted message timed out".to_string())??;
+    let body = session.decrypt(&frame)?;
+    let msg: PeerMsg = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    handle_peer_msg(msg, &runtime, &remote.handle).await;
+    Ok(())
 }
 
-pub(crate) async fn handle_peer_msg(msg: PeerMsg, runtime: &PeerRuntime) {
+pub(crate) async fn handle_peer_msg(
+    mut msg: PeerMsg,
+    runtime: &PeerRuntime,
+    authenticated_peer: &str,
+) {
+    if let PeerMsg::Dm { to, .. } = &msg {
+        let local_handle = runtime.guild_state.lock().await.my_handle.clone();
+        if to != &local_handle {
+            return;
+        }
+    }
+    match &mut msg {
+        PeerMsg::Presence { from, .. }
+        | PeerMsg::Chat { from, .. }
+        | PeerMsg::Dm { from, .. }
+        | PeerMsg::Ping { from, .. }
+        | PeerMsg::FileOffer { from, .. }
+        | PeerMsg::FileDrop { from, .. }
+        | PeerMsg::CollabRequest { from, .. }
+        | PeerMsg::CollabAccept { from, .. }
+        | PeerMsg::CollabDecline { from, .. }
+        | PeerMsg::CollabOp { from, .. }
+        | PeerMsg::Cursor { from, .. } => *from = authenticated_peer.to_string(),
+    }
     match msg {
         PeerMsg::Presence { from, guild, file } => {
             runtime.guild_state.lock().await.add_or_update_peer(
@@ -509,7 +535,9 @@ pub(crate) async fn handle_peer_msg(msg: PeerMsg, runtime: &PeerRuntime) {
             name,
             data_b64,
         } => {
+            if data_b64.len() > MAX_SHARED_FILE_B64 { return; }
             let data = crate::transfer::base64_decode_pub(&data_b64);
+            if data.len() > MAX_SHARED_FILE_BYTES { return; }
             let size = data.len();
             let file = SharedFile {
                 name: name.clone(),
@@ -545,16 +573,16 @@ pub(crate) async fn handle_peer_msg(msg: PeerMsg, runtime: &PeerRuntime) {
             file,
             initial_text,
         } => {
+            if initial_text.len() > MAX_COLLAB_TEXT_BYTES { return; }
             // Create the responder-side session now; without it, accepting later
             // found no session and nothing was ever sent back.
             let peer = runtime.guild_state.lock().await.find_peer(&from).cloned();
             if let Some(peer) = peer {
-                runtime.collab_mgr.lock().await.accept_session(
-                    session_id,
-                    &file,
-                    &peer,
-                    &initial_text,
-                );
+                let mut manager = runtime.collab_mgr.lock().await;
+                if manager.has_session(session_id) {
+                    return;
+                }
+                manager.accept_session(session_id, &file, &peer, &initial_text);
             }
             let _ = runtime.events.send(OutgoingMsg::CollabRequest {
                 session_id,
@@ -564,18 +592,34 @@ pub(crate) async fn handle_peer_msg(msg: PeerMsg, runtime: &PeerRuntime) {
             });
         }
         PeerMsg::CollabAccept { session_id, from } => {
-            if let Some(s) = runtime.collab_mgr.lock().await.get_session(session_id) {
-                s.accept();
-            }
+            let accepted = if let Some(s) = runtime.collab_mgr.lock().await.get_session(session_id) {
+                if s.peer_handle == from {
+                    s.accept();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !accepted { return; }
             let _ = runtime.events.send(OutgoingMsg::CollabAccepted {
                 session_id,
                 peer: from,
             });
         }
         PeerMsg::CollabDecline { session_id, from } => {
-            if let Some(s) = runtime.collab_mgr.lock().await.get_session(session_id) {
-                s.close();
-            }
+            let declined = if let Some(s) = runtime.collab_mgr.lock().await.get_session(session_id) {
+                if s.peer_handle == from {
+                    s.close();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !declined { return; }
             let _ = runtime.events.send(OutgoingMsg::CollabDeclined {
                 session_id,
                 peer: from,
@@ -590,23 +634,25 @@ pub(crate) async fn handle_peer_msg(msg: PeerMsg, runtime: &PeerRuntime) {
             let mut cm = runtime.collab_mgr.lock().await;
             let mut edit_info = None;
             if let Some(session) = cm.get_session(session_id) {
-                if let Ok(op) = serde_json::from_str::<crate::crdt::CrdtOp>(&op_json) {
-                    let (pos, is_insert, text_len) = session.apply_remote_get_edit(&op);
-                    // Position-annotated op for the C editor, including the inserted
-                    // text (the editor reads "text"; it used to be missing).
-                    let text = match &op {
-                        crate::crdt::CrdtOp::Insert { value, .. } => value.to_string(),
-                        _ => String::new(),
-                    };
-                    edit_info = Some(
-                        serde_json::json!({
-                            "pos": pos,
-                            "is_insert": is_insert,
-                            "text_len": text_len,
-                            "text": text,
-                        })
-                        .to_string(),
-                    );
+                if session.peer_handle == authenticated_peer && session.is_active() {
+                    if let Ok(op) = serde_json::from_str::<crate::crdt::CrdtOp>(&op_json) {
+                        let (pos, is_insert, text_len) = session.apply_remote_get_edit(&op);
+                        // Position-annotated op for the C editor, including the inserted
+                        // text (the editor reads "text"; it used to be missing).
+                        let text = match &op {
+                            crate::crdt::CrdtOp::Insert { value, .. } => value.to_string(),
+                            _ => String::new(),
+                        };
+                        edit_info = Some(
+                            serde_json::json!({
+                                "pos": pos,
+                                "is_insert": is_insert,
+                                "text_len": text_len,
+                                "text": text,
+                            })
+                            .to_string(),
+                        );
+                    }
                 }
             }
             drop(cm);
