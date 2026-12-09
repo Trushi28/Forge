@@ -75,6 +75,7 @@ typedef struct {
     int   right_panel_widget_count;
     bool  right_panel_visible;
     int   right_panel_width;
+    int   split_ratio;          /* percentage allocated to the left split pane */
 
     /* [plugins] and [scripts] */
     bool  allow_plugin_workers;

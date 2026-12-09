@@ -6,6 +6,7 @@
 #include "ui.h"
 #include "theme.h"
 #include "config.h"
+#include "syntax.h"
 #include <stdbool.h>
 #include <stdarg.h>
 
@@ -101,6 +102,13 @@ typedef struct RenderState {
     bool modal_editing;
     bool insert_mode;
     bool visual_mode;
+
+    /* Cached tree-sitter C highlights, refreshed by Buffer identity/revision. */
+    uint64_t syntax_buffer_identity;
+    uint64_t syntax_buffer_revision;
+    bool syntax_cache_checked;
+    uint8_t *syntax_tokens;
+    size_t syntax_token_len;
 } RenderState;
 
 void ui_register_builtins(UIRegistry *ui);

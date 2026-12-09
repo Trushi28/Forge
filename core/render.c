@@ -101,12 +101,20 @@ void render_init(RenderState *r, int width, int height) {
     r->extra_cursor_count = 0;
     memset(r->extra_cx, 0, sizeof(r->extra_cx));
     memset(r->extra_cy, 0, sizeof(r->extra_cy));
+    r->syntax_buffer_identity = 0;
+    r->syntax_buffer_revision = 0;
+    r->syntax_cache_checked = false;
+    r->syntax_tokens = NULL;
+    r->syntax_token_len = 0;
     alloc_cell_bufs(r);
 }
 
 void render_free(RenderState *r) {
     free_cell_bufs(r);
     free(r->output_stream);
+    free(r->syntax_tokens);
+    r->syntax_tokens = NULL;
+    r->syntax_token_len = 0;
 }
 
 void render_resize(RenderState *r, int width, int height) {
@@ -219,18 +227,17 @@ static void adjust_scroll(RenderState *r, Buffer *b, UIRegistry *ui, int cx, int
    Fast single-pass per line; no regex or AST needed.
    ══════════════════════════════════════════════════════════════ */
 
-typedef enum {
-    HL_NORMAL,
-    HL_KEYWORD,
-    HL_TYPE,
-    HL_STRING,
-    HL_NUMBER,
-    HL_COMMENT,
-    HL_OPERATOR,
-    HL_PREPROC,
-    HL_FUNCTION,
-    HL_CONSTANT
-} HighlightKind;
+typedef SyntaxTokenKind HighlightKind;
+#define HL_NORMAL   SYNTAX_TOKEN_NORMAL
+#define HL_KEYWORD  SYNTAX_TOKEN_KEYWORD
+#define HL_TYPE     SYNTAX_TOKEN_TYPE
+#define HL_STRING   SYNTAX_TOKEN_STRING
+#define HL_NUMBER   SYNTAX_TOKEN_NUMBER
+#define HL_COMMENT  SYNTAX_TOKEN_COMMENT
+#define HL_OPERATOR SYNTAX_TOKEN_OPERATOR
+#define HL_PREPROC  SYNTAX_TOKEN_PREPROC
+#define HL_FUNCTION SYNTAX_TOKEN_FUNCTION
+#define HL_CONSTANT SYNTAX_TOKEN_CONSTANT
 
 typedef enum {
     SYNTAX_GENERIC, SYNTAX_C, SYNTAX_RUST, SYNTAX_PYTHON,
@@ -342,6 +349,51 @@ static SyntaxLanguage syntax_for_filename(const char *filename) {
     if (!strcmp(ext, ".json") || !strcmp(ext, ".jsonc")) return SYNTAX_JSON;
     if (!strcmp(ext, ".toml")) return SYNTAX_TOML;
     return SYNTAX_GENERIC;
+}
+
+static bool filename_uses_tree_sitter_c(const char *filename) {
+    if (!filename) return false;
+    char clean_name[128];
+    snprintf(clean_name, sizeof(clean_name), "%s", filename);
+    char *modified = strstr(clean_name, " ●");
+    if (modified && modified[4] == '\0') *modified = '\0';
+    const char *ext = strrchr(clean_name, '.');
+    return ext && (!strcmp(ext, ".c") || !strcmp(ext, ".h"));
+}
+
+static bool update_tree_sitter_cache(RenderState *r, Buffer *b,
+                                     SyntaxLanguage language) {
+    if (language != SYNTAX_C || !b) return false;
+    if (r->syntax_cache_checked &&
+        r->syntax_buffer_identity == b->identity &&
+        r->syntax_buffer_revision == b->revision)
+        return r->syntax_tokens != NULL;
+
+    free(r->syntax_tokens);
+    r->syntax_tokens = NULL;
+    r->syntax_token_len = 0;
+    r->syntax_buffer_identity = b->identity;
+    r->syntax_buffer_revision = b->revision;
+    r->syntax_cache_checked = true;
+
+    size_t len = buffer_total_len(b);
+    if (len > UINT32_MAX) return false;
+    char *source = buffer_get_text(b);
+    uint8_t *tokens = malloc(len ? len : 1);
+    if (!source || !tokens) {
+        free(source);
+        free(tokens);
+        return false;
+    }
+    bool ok = syntax_highlight_c(source, len, tokens);
+    free(source);
+    if (!ok) {
+        free(tokens);
+        return false;
+    }
+    r->syntax_tokens = tokens;
+    r->syntax_token_len = len;
+    return true;
 }
 
 static bool syntax_word_match(const char *word, int len, SyntaxLanguage lang,
@@ -1199,6 +1251,8 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                                    r->active_tab < r->tab_count)
                                       ? r->tab_names[r->active_tab] : NULL;
     SyntaxLanguage language = syntax_for_filename(active_filename);
+    bool tree_c_highlighting = filename_uses_tree_sitter_c(active_filename) &&
+                               update_tree_sitter_cache(r, b, language);
 
 
     /* ── Build back-buffer (text rows) ───────────────────────*/
@@ -1310,6 +1364,14 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                     hl = malloc(llen * sizeof(HighlightKind));
                     memset(hl, 0, llen * sizeof(HighlightKind));
                     highlight_line(line, llen, hl, &syntax_state, language);
+                    if (tree_c_highlighting) {
+                        size_t line_offset = buffer_line_to_offset(b, (size_t)logical);
+                        for (int i = 0; i < llen && line_offset + (size_t)i < r->syntax_token_len; i++) {
+                            uint8_t parsed = r->syntax_tokens[line_offset + (size_t)i];
+                            if (parsed != SYNTAX_TOKEN_NORMAL)
+                                hl[i] = (HighlightKind)parsed;
+                        }
+                    }
                 } else {
                     /* Empty line — still need to maintain block comment state */
                     HighlightKind dummy;

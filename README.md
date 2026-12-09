@@ -13,7 +13,7 @@ Linux only for now.
 
 ## Build
 
-Requires GCC or Clang and Make. libgit2 (with headers) and a Rust toolchain are optional.
+Requires GCC or Clang and Make. libgit2, tree-sitter with its C grammar, utf8proc, and a Rust toolchain are optional.
 
 ```sh
 make                 # builds ./forge (libgit2 auto-detected; WITH_GIT=0/1 to force)
@@ -22,6 +22,8 @@ make                 # builds ./forge (libgit2 auto-detected; WITH_GIT=0/1 to fo
 make net             # builds forge-net (needs cargo)
 make plugins         # builds the example .so plugins
 ```
+
+When `tree-sitter` and `tree-sitter-c` are discoverable through `pkg-config`, Forge uses the C grammar for `.c` and `.h` files. Other languages and C++ use the built-in tokenizer. Set `WITH_TREE_SITTER=0` to disable the optional parser.
 
 `./build.sh` wraps the same steps with dependency checks (`./build.sh all`, `release`, `install`, `setup`).
 
@@ -46,7 +48,7 @@ make plugins         # builds the example .so plugins
 | `Shift+arrows` | Select (`Ctrl+C` copies selection, `Ctrl+V` pastes) |
 | `Alt+click`, `Ctrl+Alt+↑/↓` | Add cursor (`Esc` clears) |
 | `Ctrl+PgUp` / `Ctrl+PgDn` | Switch buffers |
-| Optional modal mode (`[editor].modal = true`) | `i` insert, `Esc` normal, `h/j/k/l` move, `w/b` word jump, `x` delete, `u` undo, `v` select, `y` copy selection, `d` delete selection, `o` open line below |
+| Optional modal mode (`[editor].modal = true`) | `i/a/I/A` insert, `Esc` normal, `h/j/k/l` move, `w/b` word jump, `0/$` line bounds, `gg/G` document bounds, `x` delete, `dd/yy` delete or yank line, `p/P` paste line register, `u` undo, `v/y/d` visual selection, `o/O` open line below/above |
 
 ## Configuration
 
@@ -65,6 +67,9 @@ auto_detect = true
 
 [git]
 timeline = true
+
+[ui]
+split_ratio = 50          # left pane percentage, clamped to 25..75
 
 [ui.slots.statusbar]
 widgets = ["filename", "git_branch", "lsp_status", "cursor_pos", "theme", "encoding", "line_count"]
@@ -144,9 +149,9 @@ See [SECURITY.md](SECURITY.md) for the current trust model, hardening notes, and
 ## Known limitations
 
 - Unicode editing uses grapheme boundaries for cursor movement and deletion. Full UAX #29 behavior and Unicode word classes use optional utf8proc; the built-in fallback covers common combining marks, emoji ZWJ sequences, regional-indicator flags, and broad non-ASCII word ranges. Terminal font widths can still differ from Forge's estimate.
-- Syntax highlighting selects token lists and comment rules for C/C++, Rust, Python, JavaScript/TypeScript, Go, shell, JSON, and TOML, with a generic fallback. Python triple-quoted strings and JavaScript template literals carry across lines. It is still a tokenizer, not a grammar parser; nested syntax, template interpolation, and language-specific edge cases are not fully parsed.
+- C and header files use the optional tree-sitter C grammar when installed; C++ and Rust, Python, JavaScript/TypeScript, Go, shell, JSON, TOML, and unknown files use the built-in tokenizer. Python triple-quoted strings and JavaScript template literals carry across lines. The tokenizer does not parse nested syntax or template interpolation.
 - Clipboard uses `wl-clipboard`, `xclip`, or `xsel`; paste is capped at 8 MiB and inserts at all active cursors. Replacing a visual selection is single-cursor only. Large pastes are refused during Guild co-editing to avoid silently diverging peers.
-- Split view supports two buffers side by side. Open another tab, toggle with `Ctrl+\\`, switch focus with `Ctrl+W`, and use `Ctrl+PgUp` / `Ctrl+PgDn` to change the focused pane's buffer. Both panes can also show the same buffer. Optional modal editing provides basic normal, insert, and visual selection modes; it is not a full Vim implementation.
+- Split view supports two buffers side by side. Open another tab, toggle with `Ctrl+\\`, switch focus with `Ctrl+W`, and use `Ctrl+PgUp` / `Ctrl+PgDn` to change the focused pane's buffer. Both panes can also show the same buffer; `[ui].split_ratio` adjusts the left pane from 25% to 75%. Optional modal editing includes basic line yank/delete and paste commands, but it is not a full Vim implementation.
 - Status bar fields can be reordered or hidden with `[ui.slots.statusbar].widgets`; supported fields are `filename`, `git_branch`, `lsp_status`, `cursor_pos`, `theme`, `encoding`, and `line_count`. `mode_indicator` remains on the left beside the status message. The bottom bar visibility can be configured; arbitrary widget layouts are not implemented.
 
 ## Development

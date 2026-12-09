@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static uint64_t next_buffer_identity = 1;
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -166,6 +168,10 @@ static void buffer_compact(Buffer *b) {
 
 static int ilog2(size_t n) { int r = 0; while (n > 1) { n >>= 1; r++; } return r; }
 
+static void buffer_bump_revision(Buffer *b) {
+    if (++b->revision == 0) ++b->revision;
+}
+
 /* ══════════════════════════════════════════════════════════════
    Buffer lifecycle
    ══════════════════════════════════════════════════════════════ */
@@ -174,6 +180,8 @@ Buffer *buffer_new(const char *initial_content, size_t len) {
     if (len > 0 && !initial_content) return NULL;
     Buffer *b = calloc(1, sizeof(Buffer));
     if (!b) return NULL;
+    b->identity = next_buffer_identity++;
+    if (b->identity == 0) b->identity = next_buffer_identity++;
 
     b->nil = calloc(1, sizeof(PieceNode));
     if (!b->nil) { free(b); return NULL; }
@@ -287,6 +295,7 @@ void buffer_insert(Buffer *b, size_t char_pos, const char *text, size_t len) {
             prev->buf_len   += len;
             prev->own_lines += z_lines;
             fix_meta(b, prev);
+            buffer_bump_revision(b);
             return;
         }
     }
@@ -305,6 +314,7 @@ void buffer_insert(Buffer *b, size_t char_pos, const char *text, size_t len) {
     if (b->root == b->nil) {
         link_node(b, z, b->nil, false);
         b->root->color = RB_BLACK;
+        buffer_bump_revision(b);
         return;
     }
 
@@ -377,6 +387,7 @@ void buffer_insert(Buffer *b, size_t char_pos, const char *text, size_t len) {
 done:
     if (depth > 2 * ilog2(b->piece_count + 1) + 16)
         buffer_compact(b);
+    buffer_bump_revision(b);
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -385,6 +396,7 @@ done:
 
 void buffer_delete(Buffer *b, size_t char_pos, size_t del_len) {
     if (!b || del_len == 0 || b->root == b->nil) return;
+    size_t old_total = doc_len(b);
     while (del_len > 0) {
         PieceNode *curr = b->root;
         size_t     pos  = 0;
@@ -469,6 +481,7 @@ void buffer_delete(Buffer *b, size_t char_pos, size_t del_len) {
 
     if (b->dead_count > 64 && b->dead_count * 2 > b->piece_count)
         buffer_compact(b);
+    if (doc_len(b) != old_total) buffer_bump_revision(b);
 }
 
 /* ══════════════════════════════════════════════════════════════

@@ -86,6 +86,7 @@ void config_default(ForgeConfig *cfg) {
     strcpy(cfg->right_panel_widgets[0], "guild_panel");
     cfg->right_panel_visible = false;
     cfg->right_panel_width = 35;
+    cfg->split_ratio = 50;
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -158,8 +159,17 @@ static void apply_setting(ForgeConfig *cfg, const char *section,
     strip_quotes(val);
     trim(val);
 
+    /* [ui] */
+    if (strcmp(section, "ui") == 0) {
+        if (strcmp(key, "split_ratio") == 0) {
+            int ratio = atoi(val);
+            if (ratio < 25) ratio = 25;
+            if (ratio > 75) ratio = 75;
+            cfg->split_ratio = ratio;
+        }
+    }
     /* [editor] */
-    if (strcmp(section, "editor") == 0) {
+    else if (strcmp(section, "editor") == 0) {
         if (strcmp(key, "tab_width") == 0)
             cfg->tab_width = atoi(val);
         else if (strcmp(key, "use_spaces") == 0)

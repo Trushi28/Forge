@@ -154,6 +154,10 @@ typedef struct {
   int  anchor_cx, anchor_cy;
   bool modal_insert_mode;
   bool modal_visual_mode;
+  char modal_pending;
+  char *modal_register;
+  size_t modal_register_len;
+  bool modal_register_linewise;
 } EditorState;
 
 static EditorState E;
@@ -771,10 +775,22 @@ static void update_layout(void) {
   }
 }
 
+static int split_left_width(int cols) {
+  int available = cols - 1; /* reserve the separator column */
+  int ratio = E.cfg.split_ratio;
+  if (ratio < 25) ratio = 25;
+  if (ratio > 75) ratio = 75;
+  int left = available * ratio / 100;
+  if (left < 20) left = 20;
+  if (left > available - 20) left = available - 20;
+  return left;
+}
+
 static void configure_render_views(int rows, int cols) {
   E.terminal_cols = cols;
   if (E.split_view && cols >= 80) {
-    int widths[2] = {(cols - 1) / 2, cols - (cols - 1) / 2 - 1};
+    int widths[2] = {split_left_width(cols), 0};
+    widths[1] = cols - widths[0] - 1;
     int active_width = widths[E.active_pane];
     int other_width = widths[1 - E.active_pane];
     int active_col = E.active_pane == 0 ? 0 : widths[0] + 1;
@@ -799,6 +815,21 @@ static void configure_render_views(int rows, int cols) {
   update_layout();
   E.render.full_redraw = true;
   E.split_render.full_redraw = true;
+}
+
+static void refresh_render_views_from_config(void) {
+  if (E.split_view) {
+    int other = 1 - E.active_pane;
+    E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
+    E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
+    E.pane_scroll_row[other] = E.split_render.scroll_row;
+    E.pane_scroll_col[other] = E.split_render.scroll_col;
+  } else {
+    E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
+    E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
+  }
+  configure_render_views(E.ui.term_h, E.terminal_cols);
+  restore_pane_scrolls();
 }
 
 /* ── Cursor helpers ─────────────────────────────────────────── */
@@ -1612,6 +1643,146 @@ static void cmd_delete_selection(void) {
   free(whole);
 }
 
+static void modal_yank_line(void) {
+  char *line = buffer_get_line(E.buf, E.cy);
+  if (!line) return;
+  size_t len = strlen(line);
+  size_t start = buffer_line_to_offset(E.buf, (size_t)E.cy);
+  size_t total = buffer_total_len(E.buf);
+  bool has_newline = len == 0 || start + len < total;
+  char *copy = malloc(len + (has_newline ? 1 : 0) + 1);
+  if (!copy) {
+    free(line);
+    render_set_status(&E.render, "Yank failed: out of memory");
+    return;
+  }
+  memcpy(copy, line, len);
+  if (has_newline) copy[len++] = '\n';
+  copy[len] = '\0';
+  free(line);
+  free(E.modal_register);
+  E.modal_register = copy;
+  E.modal_register_len = len;
+  E.modal_register_linewise = true;
+  render_set_status(&E.render, "Yanked line");
+}
+
+static void modal_delete_line(void) {
+  size_t total = buffer_total_len(E.buf);
+  size_t start = buffer_line_to_offset(E.buf, (size_t)E.cy);
+  char *line = buffer_get_line(E.buf, E.cy);
+  if (!line) return;
+  size_t line_len_bytes = strlen(line);
+  free(line);
+
+  size_t end = start + line_len_bytes;
+  if (end < total) {
+    end++; /* consume this line's newline */
+  } else if (E.cy > 0 && start > 0) {
+    start--; /* deleting the last line also removes its preceding newline */
+  }
+  if (end <= start) return;
+  size_t len = end - start;
+  char *deleted = malloc(len + 1);
+  if (!deleted) {
+    render_set_status(&E.render, "Delete failed: out of memory");
+    return;
+  }
+  buffer_read_range(E.buf, start, deleted, len);
+  deleted[len] = '\0';
+  int old_cx = E.cx, old_cy = E.cy;
+  undo_record(&E.undo, UNDO_DELETE, start, deleted, len, old_cx, old_cy);
+  buffer_delete(E.buf, start, len);
+  send_collab_op((int)start, false, deleted, (int)len);
+  size_t line_count = buffer_line_count(E.buf);
+  if ((size_t)E.cy >= line_count && E.cy > 0) E.cy--;
+  E.cx = 0;
+  clamp_cx(&E.cx, E.cy);
+  E.selection_active = false;
+  E.modal_visual_mode = false;
+  E.render.full_redraw = true;
+  mark_modified();
+  update_completion_on_edit();
+  free(deleted);
+}
+
+static void modal_paste_register(bool after_cursor) {
+  if (!E.modal_register || E.modal_register_len == 0) {
+    render_set_status(&E.render, "Register is empty");
+    return;
+  }
+  size_t pos;
+  const char *text = E.modal_register;
+  size_t len = E.modal_register_len;
+  char *joined = NULL;
+  if (E.modal_register_linewise) {
+    if (after_cursor) {
+      size_t next_line = (size_t)E.cy + 1;
+      if (next_line < buffer_line_count(E.buf)) {
+        pos = buffer_line_to_offset(E.buf, next_line);
+      } else {
+        pos = buffer_total_len(E.buf);
+        if (pos > 0) {
+          char last;
+          buffer_read_range(E.buf, pos - 1, &last, 1);
+          if (last != '\n') {
+            joined = malloc(len + 2);
+            if (!joined) return;
+            joined[0] = '\n';
+            memcpy(joined + 1, text, len);
+            len++;
+            text = joined;
+          }
+        }
+      }
+    } else {
+      pos = buffer_line_to_offset(E.buf, (size_t)E.cy);
+    }
+  } else {
+    pos = buffer_get_offset(E.buf, E.cx, E.cy);
+    if (after_cursor) {
+      char *line = buffer_get_line(E.buf, E.cy);
+      size_t line_bytes = line ? strlen(line) : 0;
+      if ((size_t)E.cx < line_bytes)
+        pos = buffer_get_offset(E.buf,
+            (int)utf8_grapheme_next(line, line_bytes, (size_t)E.cx), E.cy);
+      free(line);
+    }
+  }
+  int old_cx = E.cx, old_cy = E.cy;
+  undo_record(&E.undo, UNDO_INSERT, pos, text, len, old_cx, old_cy);
+  buffer_insert(E.buf, pos, text, len);
+  send_collab_op((int)pos, true, text, (int)len);
+  offset_to_rowcol(pos + len, &E.cy, &E.cx);
+  free(joined);
+  mark_modified();
+  E.render.full_redraw = true;
+  update_completion_on_edit();
+}
+
+static void modal_open_line(bool below) {
+  size_t pos;
+  if (below) {
+    char *line = buffer_get_line(E.buf, E.cy);
+    size_t len = line ? strlen(line) : 0;
+    free(line);
+    pos = buffer_line_to_offset(E.buf, (size_t)E.cy) + len;
+    if (pos < buffer_total_len(E.buf)) pos++;
+  } else {
+    pos = buffer_line_to_offset(E.buf, (size_t)E.cy);
+  }
+  static const char newline = '\n';
+  undo_record(&E.undo, UNDO_INSERT, pos, &newline, 1, E.cx, E.cy);
+  buffer_insert(E.buf, pos, &newline, 1);
+  send_collab_op((int)pos, true, &newline, 1);
+  offset_to_rowcol(pos, &E.cy, &E.cx);
+  E.modal_insert_mode = true;
+  E.modal_visual_mode = false;
+  E.selection_active = false;
+  mark_modified();
+  E.render.full_redraw = true;
+}
+
 static bool modal_translate_key(int *key) {
   if (!E.cfg.modal_editing) return false;
   if (E.modal_insert_mode) {
@@ -1624,8 +1795,34 @@ static bool modal_translate_key(int *key) {
     return true;
   }
 
+  if (E.modal_pending) {
+    char pending = E.modal_pending;
+    E.modal_pending = 0;
+    if (pending == 'd' && *key == 'd') {
+      modal_delete_line();
+      return true;
+    }
+    if (pending == 'y' && *key == 'y') {
+      modal_yank_line();
+      return true;
+    }
+    if (pending == 'g' && *key == 'g') {
+      E.cy = 0;
+      E.cx = 0;
+      E.render.full_redraw = true;
+      return true;
+    }
+    if (*key == KEY_ESC) {
+      render_set_status(&E.render, "NORMAL mode");
+      return true;
+    }
+    render_set_status(&E.render, "Unknown modal command");
+    return true;
+  }
+
   switch (*key) {
     case KEY_ESC:
+      E.modal_pending = 0;
       E.modal_visual_mode = false;
       E.selection_active = false;
       E.render.full_redraw = true;
@@ -1683,6 +1880,12 @@ static bool modal_translate_key(int *key) {
     case 'b': *key = KEY_WORD_LEFT; return false;
     case '0': *key = KEY_HOME; return false;
     case '$': *key = KEY_END; return false;
+    case 'G':
+      E.cy = (int)buffer_line_count(E.buf) - 1;
+      if (E.cy < 0) E.cy = 0;
+      E.cx = 0;
+      E.render.full_redraw = true;
+      return true;
     case 'x':
       if (E.modal_visual_mode && E.selection_active) {
         cmd_delete_selection();
@@ -1699,20 +1902,33 @@ static bool modal_translate_key(int *key) {
         E.render.full_redraw = true;
         return true;
       }
-      break;
+      E.modal_pending = 'y';
+      render_set_status(&E.render, "y pending");
+      return true;
     case 'd':
       if (E.modal_visual_mode && E.selection_active) {
         cmd_delete_selection();
         return true;
       }
-      break;
+      E.modal_pending = 'd';
+      render_set_status(&E.render, "d pending");
+      return true;
+    case 'g':
+      E.modal_pending = 'g';
+      render_set_status(&E.render, "g pending");
+      return true;
+    case 'p':
+      modal_paste_register(true);
+      return true;
+    case 'P':
+      modal_paste_register(false);
+      return true;
     case 'o':
-      E.cx = line_len(E.buf, E.cy);
-      E.modal_insert_mode = true;
-      E.modal_visual_mode = false;
-      E.selection_active = false;
-      *key = '\n';
-      return false;
+      modal_open_line(true);
+      return true;
+    case 'O':
+      modal_open_line(false);
+      return true;
     default: break;
   }
 
@@ -3473,6 +3689,7 @@ int main(int argc, char **argv) {
           fs_vm_set_shell_enabled(&E.scripts, E.cfg.scripts_allow_shell);
           theme_load(&E.theme, E.cfg.theme_name);
           render_set_theme(&E.render, &E.theme);
+          refresh_render_views_from_config();
           render_set_status(&E.render, "config reloaded");
           /* Re-add watch in case inode changed */
           if (E.config_watch_fd != -1) {
@@ -3495,6 +3712,7 @@ int main(int argc, char **argv) {
           fs_vm_set_shell_enabled(&E.scripts, E.cfg.scripts_allow_shell);
           theme_load(&E.theme, E.cfg.theme_name);
           render_set_theme(&E.render, &E.theme);
+          refresh_render_views_from_config();
           render_set_status(&E.render, "config reloaded");
         }
       }
@@ -4229,7 +4447,7 @@ int main(int argc, char **argv) {
     /* ── Mouse events ────────────────────────────────── */
     if (E.split_view && (key == KEY_MOUSE_LEFT || key == KEY_ALT_MOUSE_LEFT ||
                          key == KEY_MOUSE_SCROLL_UP || key == KEY_MOUSE_SCROLL_DOWN)) {
-      int right_start = (E.terminal_cols - 1) / 2 + 1;
+      int right_start = split_left_width(E.terminal_cols) + 1;
       int clicked_pane = g_mouse_x < right_start ? 0 : 1;
       if (clicked_pane != E.active_pane) focus_other_pane();
       if (clicked_pane == 1) g_mouse_x -= right_start;
@@ -4851,6 +5069,7 @@ int main(int argc, char **argv) {
 
   render_free(&E.render);
   render_free(&E.split_render);
+  free(E.modal_register);
 
   /* Free all open buffers and their undo stacks */
   save_active_buffer();

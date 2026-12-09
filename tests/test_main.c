@@ -106,6 +106,29 @@ static void test_buffer_new_empty(void) {
     buffer_free(b);
 }
 
+static void test_buffer_identity_and_revision(void) {
+    Buffer *first = buffer_new("a", 1);
+    Buffer *second = buffer_new("b", 1);
+    CHECK(first && second, "buffers should allocate");
+    if (!first || !second) {
+        buffer_free(first);
+        buffer_free(second);
+        return;
+    }
+    CHECK(first->identity != second->identity,
+          "buffer allocations need unique syntax cache identities");
+    uint64_t revision = first->revision;
+    buffer_insert(first, 1, "b", 1);
+    CHECK(first->revision != revision,
+          "insert should invalidate cached syntax tokens");
+    revision = first->revision;
+    buffer_delete(first, 0, 1);
+    CHECK(first->revision != revision,
+          "delete should invalidate cached syntax tokens");
+    buffer_free(first);
+    buffer_free(second);
+}
+
 static void test_buffer_new_with_content(void) {
     const char *text = "Hello, world!";
     Buffer *b = buffer_new(text, strlen(text));
@@ -341,16 +364,48 @@ static void test_clipboard_normalizes_line_endings(void) {
           "clipboard text with NUL bytes must be rejected");
 }
 
+static void test_optional_tree_sitter_c_highlights(void) {
+    const char source[] = "int add(int lhs, int rhs) { /* note */ return lhs + rhs; }\n"
+                          "int main(void) { const char *s = \"ok\"; return add(1, 2); }\n";
+    uint8_t *tokens = calloc(sizeof(source), sizeof(*tokens));
+    CHECK(tokens != NULL, "syntax token buffer should allocate");
+    if (!tokens) return;
+#ifdef HAS_TREE_SITTER_C
+    CHECK(syntax_highlight_c(source, sizeof(source) - 1, tokens),
+          "tree-sitter should parse C source");
+    const char *comment = strstr(source, "/* note */");
+    const char *literal = strstr(source, "\"ok\"");
+    const char *function = strstr(source, "add(");
+    CHECK(comment && tokens[comment - source] == SYNTAX_TOKEN_COMMENT,
+          "C comment should be captured by the grammar");
+    CHECK(literal && tokens[literal - source] == SYNTAX_TOKEN_STRING,
+          "C string should be captured by the grammar");
+    CHECK(function && tokens[function - source] == SYNTAX_TOKEN_FUNCTION,
+          "C function declarator should be captured by the grammar");
+#else
+    CHECK(!syntax_highlight_c(source, sizeof(source) - 1, tokens),
+          "tree-sitter support should remain optional");
+#endif
+    free(tokens);
+}
+
 static void test_config_bottombar_visibility_is_independent(void) {
     const char *path = "/tmp/test_forge_layout.toml";
-    write_temp_file(path, "[ui.slots.bottombar]\nvisible = false\n");
+    write_temp_file(path, "[ui]\nsplit_ratio = 62\n[ui.slots.bottombar]\nvisible = false\n");
     ForgeConfig cfg;
     config_default(&cfg);
     CHECK(!cfg.modal_editing, "modal editing should stay opt-in");
     CHECK(cfg.git_timeline, "git timeline defaults should be enabled");
     CHECK(config_load(&cfg, path) == 0, "layout config should load");
     CHECK(!cfg.bottombar_visible, "bottom bar visibility should be configurable");
+    ASSERT_EQ_INT(cfg.split_ratio, 62);
     CHECK(cfg.git_timeline, "bottom bar visibility must not overwrite git settings");
+    remove(path);
+
+    write_temp_file(path, "[ui]\nsplit_ratio = 90\n");
+    config_default(&cfg);
+    CHECK(config_load(&cfg, path) == 0, "split ratio config should load");
+    ASSERT_EQ_INT(cfg.split_ratio, 75);
     remove(path);
 
     write_temp_file(path, "[editor]\nmodal = true\n");
@@ -791,6 +846,7 @@ int main(void) {
 
     printf(ANSI_BOLD "── Buffer Tests ──" ANSI_RESET "\n");
     RUN_TEST(test_buffer_new_empty);
+    RUN_TEST(test_buffer_identity_and_revision);
     RUN_TEST(test_buffer_new_with_content);
     RUN_TEST(test_buffer_insert_beginning);
     RUN_TEST(test_buffer_insert_end);
@@ -808,6 +864,7 @@ int main(void) {
     RUN_TEST(test_utf8_decode_and_display_columns);
     RUN_TEST(test_utf8_grapheme_navigation_and_width);
     RUN_TEST(test_clipboard_normalizes_line_endings);
+    RUN_TEST(test_optional_tree_sitter_c_highlights);
     RUN_TEST(test_config_bottombar_visibility_is_independent);
     RUN_TEST(test_plugin_worker_event_and_notify);
     RUN_TEST(test_buffer_total_len);

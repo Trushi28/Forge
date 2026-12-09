@@ -28,6 +28,8 @@ typedef struct Buffer {
   size_t      piece_count;    /* live nodes in tree (incl. dead ones)  */
   size_t      dead_count;     /* zero-length nodes awaiting compaction */
   PieceNode  *free_list;      /* recycled nodes (linked via ->right)   */
+  uint64_t    revision;        /* increments after every successful edit */
+  uint64_t    identity;        /* unique for this Buffer allocation */
 
 } Buffer;
 
