@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <time.h>
 
 /* ── Undo entry types ───────────────────────────────────────── */
 
@@ -24,23 +25,32 @@ struct UndoEntry {
     char             *replacement;
     size_t            replacement_len;
     int               cx, cy;    /* cursor position before the operation */
-    struct UndoEntry *children[8];
+    unsigned long     seq;       /* creation order; the root is 0 */
+    time_t            time;      /* when the change was made (or last merged) */
+    struct UndoEntry **children; /* every branch is kept */
     int               child_count;
+    int               child_cap;
     struct UndoEntry *parent;
-    struct UndoEntry *most_recent_child; /* internal helper to track redo path */
+    struct UndoEntry *most_recent_child; /* the branch Redo follows */
 };
 
 /* ── Undo stack (represented as undo tree) ──────────────────── */
 
 typedef struct {
     UndoEntry *root;
-    UndoEntry *current;
-    UndoEntry *last_branch;
+    UndoEntry *current;     /* the state the buffer is in */
+    UndoEntry *saved;       /* the state last written to disk */
+    unsigned long next_seq;
+    unsigned long barrier;  /* entries older than this can't be replayed */
+    size_t     count;       /* entries, not counting the root */
 } UndoStack;
 
 /* ── Public API ─────────────────────────────────────────────── */
 
 void undo_init(UndoStack *u);
+/* Someone else changed the text: entries made so far no longer line up
+   with it, so undo and redo stop at them. */
+void undo_block_before(UndoStack *u);
 void undo_free(UndoStack *u);
 
 /* Record an edit operation.
@@ -73,7 +83,24 @@ UndoEntry *undo_redo(UndoStack *u);
 bool undo_can_undo(UndoStack *u);
 bool undo_can_redo(UndoStack *u);
 
-/* Get the root of the last discarded branch */
-UndoEntry* undo_get_last_branch(UndoStack *u);
+/* ── Undo tree navigation ───────────────────────────────────── */
+
+/* One step on the way from the current state to target: returns the entry to
+   apply and sets *forward (true = redo it, false = undo it), or NULL when the
+   buffer is at target. Call repeatedly; each call moves u->current. */
+UndoEntry *undo_step_toward(UndoStack *u, UndoEntry *target, bool *forward);
+
+/* Is the entry part of the current state (an ancestor of current or current)? */
+bool undo_is_applied(const UndoStack *u, const UndoEntry *e);
+
+/* All entries, newest first (the root last). Returns the count written. */
+size_t undo_list(const UndoStack *u, UndoEntry **out, size_t cap);
+
+/* Saved-state tracking: the buffer is unmodified when current == saved. */
+void undo_mark_saved(UndoStack *u);
+bool undo_at_saved(const UndoStack *u);
+
+/* A one-line description such as: insert "foo" */
+void undo_describe(const UndoEntry *e, char *out, size_t cap);
 
 #endif

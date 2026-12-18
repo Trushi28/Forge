@@ -1,21 +1,35 @@
 /*
- * statusbar.c — Custom statusbar widget plugin
+ * statusbar.c — worker plugin that shows the word count in the status bar.
  *
- * Adds a word count and character count to the statusbar.
+ * It asks the editor for "stats" when a file is opened or saved. Reading
+ * editor data needs  [plugins] allow_read = true; without it the editor
+ * refuses the request and this worker shows nothing.
  *
- * Build: gcc -shared -fPIC -o statusbar.so statusbar.c
+ * Build:   ./forge plugin build plugins/statusbar.c
+ * Enable:  [plugins] allow_workers = true  and  allow_read = true
  */
-
-#include "../core/forge_api.h"
 #include <stdio.h>
 #include <string.h>
-#include <ctype.h>
 
-static void handle_save(const char *filepath) {
-    (void)filepath;
-    forge_notify("statusbar plugin: file saved");
-}
-
-FORGE_PLUGIN_INIT {
-    forge_on_save(handle_save);
+int main(void) {
+    char line[8192];
+    long next_id = 1;
+    while (fgets(line, sizeof line, stdin)) {
+        if (strstr(line, "\"event\":\"save\"") || strstr(line, "\"event\":\"open\"")) {
+            printf("{\"protocol\":3,\"action\":\"request\",\"id\":%ld,\"what\":\"stats\"}\n",
+                   next_id++);
+        } else if (strstr(line, "\"event\":\"response\"")) {
+            unsigned long lines = 0, words = 0, bytes = 0;
+            const char *value = strstr(line, "\"value\":\"");
+            if (value && sscanf(value + 9, "%lu %lu %lu", &lines, &words, &bytes) == 3)
+                printf("{\"protocol\":3,\"action\":\"set_status\",\"text\":\"%lu words\"}\n",
+                       words);
+            else
+                printf("{\"protocol\":3,\"action\":\"set_status\",\"text\":\"\"}\n");
+        } else {
+            continue;
+        }
+        fflush(stdout);
+    }
+    return 0;
 }

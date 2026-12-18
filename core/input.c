@@ -17,13 +17,30 @@ static struct termios orig_termios;
 static unsigned char pending_input[4];
 static int pending_input_count;
 
+/* Bytes normally come from stdin; input_parse_bytes() swaps in a memory
+   source so the escape-sequence parser can be unit tested. */
+static const unsigned char *mem_src;
+static int mem_len, mem_pos;
+
+static int src_read(void *out, int n) {
+  if (mem_src) {
+    int avail = mem_len - mem_pos;
+    if (avail <= 0) return 0;
+    if (n > avail) n = avail;
+    memcpy(out, mem_src + mem_pos, (size_t)n);
+    mem_pos += n;
+    return n;
+  }
+  return (int)read(STDIN_FILENO, out, (size_t)n);
+}
+
 static int read_input_byte(unsigned char *out) {
   if (pending_input_count > 0) {
     *out = pending_input[0];
     memmove(pending_input, pending_input + 1, (size_t)--pending_input_count);
     return 1;
   }
-  return read(STDIN_FILENO, out, 1);
+  return src_read(out, 1);
 }
 
 static void push_input_bytes(const unsigned char *bytes, int count) {
@@ -38,9 +55,16 @@ void input_disable_raw_mode(void) {
   tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
 }
 
+/* When the terminal's erase character is ^H, byte 8 is Backspace rather
+   than Ctrl+H. */
+static bool erase_is_ctrl_h;
+
+void input_set_erase_is_ctrl_h(bool on) { erase_is_ctrl_h = on; }
+
 void input_enable_raw_mode(void) {
   if (tcgetattr(STDIN_FILENO, &orig_termios) == -1)
     exit(1);
+  erase_is_ctrl_h = orig_termios.c_cc[VERASE] == 8;
   atexit(input_disable_raw_mode);
 
   struct termios raw = orig_termios;
@@ -69,6 +93,14 @@ void input_disable_mouse(void) {
   (void)write(STDOUT_FILENO, "\x1b[?1000l", 8);
 }
 
+void input_enable_focus_events(void) {
+  (void)write(STDOUT_FILENO, "\x1b[?1004h", 8);
+}
+
+void input_disable_focus_events(void) {
+  (void)write(STDOUT_FILENO, "\x1b[?1004l", 8);
+}
+
 /* ── Escape sequence parser ─────────────────────────────────── */
 
 /* Read bytes into seq[] until we hit a CSI terminator character
@@ -77,7 +109,7 @@ void input_disable_mouse(void) {
 static int read_escape_seq(char *seq, int maxlen) {
   int n = 0;
   while (n < maxlen - 1) {
-    int r = read(STDIN_FILENO, &seq[n], 1);
+    int r = src_read(&seq[n], 1);
     if (r != 1)
       break; /* timeout / error         */
     char c = seq[n++];
@@ -93,7 +125,7 @@ static int read_escape_seq(char *seq, int maxlen) {
 static int read_exact(char *buf, int need) {
   int got = 0;
   while (got < need) {
-    int r = read(STDIN_FILENO, buf + got, need - got);
+    int r = src_read(buf + got, need - got);
     if (r <= 0)
       break;
     got += r;
@@ -179,6 +211,12 @@ static int handle_csi(const char *seq, int slen) {
       return KEY_HOME;
     case 'F':
       return KEY_END;
+    case 'Z':
+      return KEY_SHIFT_TAB;
+    case 'I':
+      return KEY_FOCUS_IN;
+    case 'O':
+      return KEY_FOCUS_OUT;
     }
     return KEY_ESC;
   }
@@ -204,6 +242,18 @@ static int handle_csi(const char *seq, int slen) {
       return KEY_HOME;
     case 8:
       return KEY_END;
+    case 11: return KEY_F1;
+    case 12: return KEY_F2;
+    case 13: return KEY_F3;
+    case 14: return KEY_F4;
+    case 15: return KEY_F5;
+    case 17: return KEY_F6;
+    case 18: return KEY_F7;
+    case 19: return KEY_F8;
+    case 20: return KEY_F9;
+    case 21: return KEY_F10;
+    case 23: return KEY_F11;
+    case 24: return KEY_F12;
     }
     return KEY_ESC;
   }
@@ -224,6 +274,12 @@ static int handle_csi(const char *seq, int slen) {
     if (mod == 7) {
       if (letter == 'A') return KEY_CTRL_ALT_UP;
       if (letter == 'B') return KEY_CTRL_ALT_DOWN;
+    }
+
+    /* Alt+Up/Down move lines (mod=3 Alt). */
+    if (mod == 3) {
+      if (letter == 'A') return KEY_ALT_UP;
+      if (letter == 'B') return KEY_ALT_DOWN;
     }
 
     if (mod == 5 || mod == 6) {
@@ -282,6 +338,7 @@ int input_read_key(void) {
 
   if (c != '\x1b') {
     unsigned char first = c;
+    if (first == 8 && erase_is_ctrl_h) return KEY_BACKSPACE;
     if (first < 0x80) return first;
     int need = first >= 0xc2 && first <= 0xdf ? 2 :
                first >= 0xe0 && first <= 0xef ? 3 :
@@ -289,7 +346,7 @@ int input_read_key(void) {
     unsigned char bytes[4] = {first, 0, 0, 0};
     int got = 1;
     while (got < need) {
-      int result = read(STDIN_FILENO, &bytes[got], 1);
+      int result = src_read(&bytes[got], 1);
       if (result != 1) break;
       got++;
     }
@@ -302,7 +359,7 @@ int input_read_key(void) {
 
   /* ── Escape sequence ──────────────────────────────────────── */
   char intro;
-  if (read(STDIN_FILENO, &intro, 1) != 1)
+  if (src_read(&intro, 1) != 1)
     return KEY_ESC; /* lone ESC — no follow-up byte */
 
   if (intro == '[') {
@@ -315,7 +372,7 @@ int input_read_key(void) {
   if (intro == 'O') {
     /* SS3 sequence */
     char ch;
-    if (read(STDIN_FILENO, &ch, 1) != 1)
+    if (src_read(&ch, 1) != 1)
       return KEY_ESC;
     switch (ch) {
     case 'H':
@@ -326,12 +383,45 @@ int input_read_key(void) {
       return KEY_WORD_RIGHT; /* rxvt Ctrl+Right */
     case 'd':
       return KEY_WORD_LEFT; /* rxvt Ctrl+Left  */
+    case 'P': return KEY_F1;
+    case 'Q': return KEY_F2;
+    case 'R': return KEY_F3;
+    case 'S': return KEY_F4;
     }
+    return KEY_ESC;
+  }
+
+  /* ESC + Enter is Alt+Enter; ESC + printable ASCII is Alt+<key>. */
+  if (intro == '\r' || intro == '\n')
+    return KEY_ALT_ENTER;
+  if (intro >= 32 && intro <= 126)
+    return KEY_ALT(intro);
+  if (intro == '\x1b') {
+    /* Esc pressed right before another key sequence (or Esc Esc): keep
+       the second ESC so that sequence still parses. */
+    unsigned char esc = 0x1b;
+    push_input_bytes(&esc, 1);
     return KEY_ESC;
   }
 
   /* ESC followed by something unrecognised — return ESC */
   return KEY_ESC;
+}
+
+int input_parse_bytes(const unsigned char *bytes, int len, int *used) {
+  unsigned char saved_pending[sizeof(pending_input)];
+  int saved_count = pending_input_count;
+  memcpy(saved_pending, pending_input, sizeof(pending_input));
+  pending_input_count = 0;
+  mem_src = bytes;
+  mem_len = len;
+  mem_pos = 0;
+  int key = input_read_key();
+  if (used) *used = mem_pos - pending_input_count;
+  mem_src = NULL;
+  memcpy(pending_input, saved_pending, sizeof(pending_input));
+  pending_input_count = saved_count;
+  return key;
 }
 
 /* ── Terminal size ──────────────────────────────────────────── */

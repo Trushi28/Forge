@@ -1,6 +1,8 @@
 #ifndef FORGE_INPUT_H
 #define FORGE_INPUT_H
 
+#include <stdbool.h>
+
 /* ── Control keys (ASCII) ────────────────────────────────────── */
 enum KeyCode {
   KEY_CTRL_A = 1,  /* line start (Emacs)         */
@@ -62,7 +64,29 @@ enum KeyCode {
   KEY_MOUSE_SCROLL_UP,
   KEY_MOUSE_SCROLL_DOWN,
   KEY_ALT_MOUSE_LEFT = 1205,
+
+  /* ── Alt / Shift modified keys ─────────────────────────── */
+  KEY_ALT_UP = 1210,
+  KEY_ALT_DOWN,
+  KEY_SHIFT_TAB,
+  KEY_ALT_ENTER,
+  KEY_FOCUS_IN,          /* terminal focus reporting (CSI I) */
+  KEY_FOCUS_OUT,         /* terminal focus reporting (CSI O) */
+
+  /* ── Function keys ─────────────────────────────────────── */
+  KEY_F1 = 1230, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6,
+  KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12,
+
+  /* Alt+<printable ASCII> is reported as KEY_ALT_BASE + character. */
+  KEY_ALT_BASE = 1300,
+  KEY_ALT_LAST = KEY_ALT_BASE + 126,
 };
+
+#define KEY_ALT(c) (KEY_ALT_BASE + (c))
+#define KEY_CTRL_SLASH 31  /* Ctrl+/ and Ctrl+_ send 0x1f */
+#define KEY_CTRL_O 15
+#define KEY_CTRL_L 12
+#define KEY_CTRL_X 24
 
 /* UTF-8 input scalars are returned above the synthetic key-code range so
    characters such as U+03E8 cannot collide with KEY_ARROW_UP. */
@@ -80,6 +104,16 @@ void input_disable_raw_mode(void);
 /* Mouse reporting — call after entering raw mode */
 void input_enable_mouse(void);
 void input_disable_mouse(void);
+
+/* Focus-in/out reporting, so the editor can re-check files on disk. */
+void input_enable_focus_events(void);
+void input_disable_focus_events(void);
+
+/* Parse one already-read key from a byte string (used by tests and macro
+   replay). Returns the key and the number of bytes consumed in *used. */
+/* Treat byte 8 as Backspace (set from the terminal's VERASE). */
+void input_set_erase_is_ctrl_h(bool on);
+int input_parse_bytes(const unsigned char *bytes, int len, int *used);
 
 /* Returns a KeyCode, ASCII value, or KEY_UNICODE_BASE + Unicode scalar.
    Returns 0 on timeout (100 ms). */

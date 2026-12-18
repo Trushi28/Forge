@@ -118,6 +118,7 @@ async fn main() {
         listen_port: port,
         rtc_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
     };
+    peer_runtime.spawn_presence_tasks();
     let peer_listener_runtime = peer_runtime.clone();
     tokio::spawn(async move {
         if let Err(e) = peer::listen(port, peer_listener_runtime).await {

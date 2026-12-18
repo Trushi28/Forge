@@ -14,6 +14,15 @@ struct RenderState;
 /* Execute a shell hook command. $FILE is replaced with filepath.
    Non-blocking: fires and forgets. */
 void plugin_run_hook(const char *command, const char *filepath);
+/* Run a command (with $FILE expanded and quoted) and wait for it, killing it
+   after timeout_ms. Returns its exit status, -1 on spawn failure, -2 on
+   timeout. The first part of its stderr is copied into err. */
+int  plugin_run_command_sync(const char *command, const char *filepath,
+                             int timeout_ms, char *err, size_t err_cap);
+
+#define PLUGIN_WIDGET_LINE      160
+#define PLUGIN_WIDGET_MAX_LINES 40
+#define PLUGIN_PROTOCOL         3
 
 /* ── Editor context — exposes editor state to plugin API ───── */
 
@@ -24,6 +33,21 @@ typedef struct {
     struct RenderState *render;    /* for forge_notify → status bar */
     const char        **filepath;  /* pointer to current filepath */
     void (*worker_insert)(const char *text, size_t len); /* main-thread edit */
+
+    /* Protocol v3 / native API actions. All run on the editor thread and go
+       through undo and collaboration like typed edits. NULL = unsupported. */
+    void (*edit_insert)(const char *text, size_t len, bool keep_cursor);
+    void (*edit_delete_before)(int n);
+    void (*edit_delete_around)(int before, int after);  /* characters, ≤ 64 each */
+    void (*replace_selection)(const char *text, size_t len);
+    void (*set_status_field)(const char *owner, const char *text);
+    bool (*open_file)(const char *path, char *err, size_t err_cap); /* project only */
+    void (*goto_pos)(int line, int col);                           /* 1-based */
+    void (*render_widget)(const char *owner, const char *title,
+                          const char (*lines)[PLUGIN_WIDGET_LINE], int count);
+    /* "selection", "line", "word", "cursor", "language" or "text" */
+    bool (*read_value)(const char *what, char *out, size_t cap, bool *truncated);
+    bool allow_worker_read;    /* [plugins] allow_read: answer worker requests */
 } EditorContext;
 
 /* Set the editor context. Must be called before plugins fire events. */
@@ -102,6 +126,11 @@ int  plugin_workers_load_dir(PluginHost *ph, const char *dir);
 bool plugin_worker_sandbox_available(void);
 void plugin_workers_stop_all(PluginHost *ph);
 void plugin_workers_poll(PluginHost *ph);
+/* Call once per key the editor handles. Events carry the counter as "seq";
+   an edit action that names an older seq is dropped, because the user has
+   typed or moved since the worker saw the event. */
+void plugin_note_input(void);
+unsigned long plugin_input_seq(void);
 int  plugin_cli(int argc, char **argv);
 
 /* Load a single plugin by path */

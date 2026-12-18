@@ -160,7 +160,13 @@ pub enum PeerMsg {
         from: String,
         line: i32,
         col: i32,
+        /// The sender's guild color ("#rrggbb"); absent from older peers
+        #[serde(default)]
+        color: String,
     },
+
+    #[serde(rename = "COLLAB_END")]
+    CollabEnd { session_id: u64, from: String },
 }
 
 impl PeerRuntime {
@@ -260,6 +266,75 @@ impl PeerRuntime {
         }
     }
 
+    /// Heartbeat and expiry: announce ourselves every 30 s; a peer silent for
+    /// 100 s is reported offline and its co-editing sessions end.
+    pub fn spawn_presence_tasks(&self) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let (from, guild, mut handles) = {
+                    let gs = runtime.guild_state.lock().await;
+                    let known: Vec<String> = gs.peers.iter().map(|p| p.handle.clone()).collect();
+                    (gs.my_handle.clone(), gs.guild_name.clone(), known)
+                };
+                // Trusted contacts too: after a restart they are not in the
+                // peer list until they are heard from.
+                for h in runtime.contacts.lock().await.reachable() {
+                    if !handles.contains(&h) {
+                        handles.push(h);
+                    }
+                }
+                let msg = PeerMsg::Presence { from, guild, file: String::new() };
+                for handle in handles {
+                    let runtime = runtime.clone();
+                    let msg = msg.clone();
+                    tokio::spawn(async move {
+                        let _ = runtime.send_to_handle(&handle, msg).await;
+                    });
+                }
+            }
+        });
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(10));
+            loop {
+                tick.tick().await;
+                runtime.expire_peers(Duration::from_secs(100)).await;
+            }
+        });
+    }
+
+    pub async fn expire_peers(&self, after: Duration) {
+        let gone = self.guild_state.lock().await.expire(after);
+        for handle in &gone {
+            let _ = self.events.send(OutgoingMsg::PeerOffline { handle: handle.clone() });
+        }
+        // End sessions with peers that just went silent. A peer not heard
+        // from yet (e.g. a request sent right after a restart) keeps its session.
+        let ended: Vec<(u64, String)> = {
+            let mut cm = self.collab_mgr.lock().await;
+            let stale: Vec<(u64, String)> = cm
+                .open_sessions()
+                .into_iter()
+                .filter(|(_, peer)| gone.contains(peer))
+                .collect();
+            for (id, _) in &stale {
+                cm.close_session(*id);
+            }
+            cm.cleanup();
+            stale
+        };
+        for (session_id, peer) in ended {
+            let _ = self.events.send(OutgoingMsg::CollabEnded {
+                session_id,
+                peer: peer.clone(),
+                reason: format!("{peer} went offline"),
+            });
+        }
+    }
+
     pub async fn send_to_handle(&self, handle: &str, msg: PeerMsg) -> Result<(), String> {
         let rtc_peer = self.rtc_peers.lock().await.get(handle).cloned();
         if let Some(peer) = rtc_peer {
@@ -269,7 +344,8 @@ impl PeerRuntime {
         }
         let addr = {
             let gs = self.guild_state.lock().await;
-            gs.find_peer(handle).map(|p| p.addr.clone())
+            // a peer known only from a message may have no address yet
+            gs.find_peer(handle).map(|p| p.addr.clone()).filter(|a| !a.is_empty())
         };
         let addr = if let Some(addr) = addr {
             addr
@@ -489,19 +565,36 @@ pub(crate) async fn handle_peer_msg(
         | PeerMsg::CollabAccept { from, .. }
         | PeerMsg::CollabDecline { from, .. }
         | PeerMsg::CollabOp { from, .. }
-        | PeerMsg::Cursor { from, .. } => *from = authenticated_peer.to_string(),
+        | PeerMsg::Cursor { from, .. }
+        | PeerMsg::CollabEnd { from, .. } => *from = authenticated_peer.to_string(),
     }
+    handle_peer_msg_inner(msg, runtime, authenticated_peer).await;
+    // Any authenticated message shows the peer is online.
+    let came_online = runtime.guild_state.lock().await.mark_heard(authenticated_peer);
+    if came_online {
+        let file = runtime
+            .guild_state
+            .lock()
+            .await
+            .find_peer(authenticated_peer)
+            .map(|p| p.current_file.clone())
+            .unwrap_or_default();
+        let _ = runtime.events.send(OutgoingMsg::PeerOnline {
+            handle: authenticated_peer.to_string(),
+            file,
+        });
+    }
+}
+
+async fn handle_peer_msg_inner(msg: PeerMsg, runtime: &PeerRuntime, authenticated_peer: &str) {
     match msg {
         PeerMsg::Presence { from, guild, file } => {
-            runtime.guild_state.lock().await.add_or_update_peer(
-                from.clone(),
-                guild,
-                String::new(),
-                file.clone(),
-            );
-            let _ = runtime
-                .events
-                .send(OutgoingMsg::PeerOnline { handle: from, file });
+            // Online/offline events come from mark_heard and the expiry task.
+            runtime
+                .guild_state
+                .lock()
+                .await
+                .add_or_update_peer(from, guild, String::new(), file);
         }
         PeerMsg::Chat { from, text } => {
             runtime
@@ -630,40 +723,117 @@ pub(crate) async fn handle_peer_msg(
             from: _,
             op_json,
         } => {
-            // Apply the remote op to the local CRDT session and get the edit position
-            let mut cm = runtime.collab_mgr.lock().await;
-            let mut edit_info = None;
-            if let Some(session) = cm.get_session(session_id) {
-                if session.peer_handle == authenticated_peer && session.is_active() {
-                    if let Ok(op) = serde_json::from_str::<crate::crdt::CrdtOp>(&op_json) {
-                        let (pos, is_insert, text_len) = session.apply_remote_get_edit(&op);
-                        // Position-annotated op for the C editor, including the inserted
-                        // text (the editor reads "text"; it used to be missing).
-                        let text = match &op {
-                            crate::crdt::CrdtOp::Insert { value, .. } => value.to_string(),
-                            _ => String::new(),
-                        };
-                        edit_info = Some(
-                            serde_json::json!({
-                                "pos": pos,
-                                "is_insert": is_insert,
-                                "text_len": text_len,
-                                "text": text,
-                            })
-                            .to_string(),
-                        );
-                    }
-                }
+            // Apply the op to our copy and tell the editor where it landed.
+            // Only the session's own peer may edit it, and only well-formed
+            // CRDT operations are applied: nothing is passed through raw.
+            enum Outcome {
+                Edit(String),
+                Unknown,
+                Ignore,
             }
-            drop(cm);
-
-            let final_json = edit_info.unwrap_or(op_json);
-            let _ = runtime.events.send(OutgoingMsg::CrdtRemote {
+            let outcome = {
+                let mut cm = runtime.collab_mgr.lock().await;
+                match cm.get_session(session_id) {
+                    None => Outcome::Unknown,
+                    Some(s) if s.peer_handle != authenticated_peer => Outcome::Ignore,
+                    Some(s) if !s.is_active() => Outcome::Unknown,
+                    Some(session) => match serde_json::from_str::<crate::crdt::CrdtOp>(&op_json) {
+                        Ok(op) => {
+                            let (pos, is_insert, text_len) = session.apply_remote_get_edit(&op);
+                            let text = match &op {
+                                crate::crdt::CrdtOp::Insert { value, .. } => value.to_string(),
+                                _ => String::new(),
+                            };
+                            Outcome::Edit(
+                                serde_json::json!({
+                                    "pos": pos,
+                                    "is_insert": is_insert,
+                                    "text_len": text_len,
+                                    "text": text,
+                                })
+                                .to_string(),
+                            )
+                        }
+                        Err(_) => Outcome::Ignore,
+                    },
+                }
+            };
+            match outcome {
+                Outcome::Edit(op_json) => {
+                    let _ = runtime.events.send(OutgoingMsg::CrdtRemote { session_id, op_json });
+                }
+                Outcome::Unknown => {
+                    // e.g. we restarted mid-session: tell the sender it is over
+                    // instead of silently dropping its edits.
+                    let me = runtime.guild_state.lock().await.my_handle.clone();
+                    let rt = runtime.clone();
+                    let peer = authenticated_peer.to_string();
+                    tokio::spawn(async move {
+                        let _ = rt
+                            .send_to_handle(&peer, PeerMsg::CollabEnd { session_id, from: me })
+                            .await;
+                    });
+                }
+                Outcome::Ignore => {}
+            }
+        }
+        PeerMsg::Cursor {
+            session_id,
+            from,
+            line,
+            col,
+            color,
+        } => {
+            let state = runtime
+                .collab_mgr
+                .lock()
+                .await
+                .get_session(session_id)
+                .map(|s| (s.peer_handle == from, s.is_active()));
+            let active = match state {
+                Some((true, true)) => true,
+                Some((false, _)) => return, // not this peer's session
+                _ => {
+                    // unknown or ended here: tell the sender
+                    let me = runtime.guild_state.lock().await.my_handle.clone();
+                    let rt = runtime.clone();
+                    tokio::spawn(async move {
+                        let _ = rt.send_to_handle(&from, PeerMsg::CollabEnd { session_id, from: me }).await;
+                    });
+                    return;
+                }
+            };
+            if !active || line < 0 || col < 0 {
+                return;
+            }
+            let color = if is_hex_color(&color) { color } else { String::new() };
+            let _ = runtime.events.send(OutgoingMsg::CursorRemote {
                 session_id,
-                op_json: final_json,
+                peer: from,
+                line,
+                col,
+                color,
             });
         }
-        PeerMsg::Cursor { .. } => {}
+        PeerMsg::CollabEnd { session_id, from } => {
+            let ended = {
+                let mut cm = runtime.collab_mgr.lock().await;
+                match cm.get_session(session_id) {
+                    Some(s) if s.peer_handle == from => {
+                        s.close();
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if ended {
+                let _ = runtime.events.send(OutgoingMsg::CollabEnded {
+                    session_id,
+                    peer: from.clone(),
+                    reason: format!("{from} left the session"),
+                });
+            }
+        }
     }
 }
 
@@ -701,6 +871,24 @@ async fn write_json<T: Serialize>(
     stream.write_all(&len).await.map_err(|e| e.to_string())?;
     stream.write_all(&bytes).await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// "#rrggbb", the only color form forwarded to the editor.
+pub(crate) fn is_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A profile color ("#rrggbb" or a name the editor also knows) as "#rrggbb".
+pub fn color_hex(color: &str) -> Option<String> {
+    const NAMES: &[(&str, &str)] = &[
+        ("cyan", "#00b7c3"), ("magenta", "#c64fbd"), ("pink", "#e86aa6"),
+        ("green", "#3fae5a"), ("yellow", "#d7b62a"), ("orange", "#e5862d"),
+        ("red", "#d6454c"), ("blue", "#3d7fe0"), ("purple", "#8d63d9"),
+        ("teal", "#2a9d8f"), ("white", "#e6e6e6"),
+    ];
+    let lower = color.trim().to_ascii_lowercase();
+    let hex = NAMES.iter().find(|(n, _)| *n == lower).map(|(_, h)| h.to_string()).unwrap_or(lower);
+    is_hex_color(&hex).then_some(hex)
 }
 
 fn now_secs() -> u64 {

@@ -85,6 +85,68 @@ typedef struct {
     bool valid;
 } LSPReferencesResult;
 
+/* ── Workspace edits (rename, formatting, code actions, applyEdit) ── */
+
+/* One text edit. Positions are LSP positions: 0-based line and UTF-16
+   code-unit column. new_text is heap-allocated. */
+typedef struct {
+    char  uri[LSP_MAX_URI];
+    int   start_line, start_col;
+    int   end_line, end_col;
+    char *new_text;
+} LSPTextEdit;
+
+typedef struct {
+    LSPTextEdit *edits;
+    int          count, cap;
+    bool         unsupported;   /* had file create/rename/delete operations */
+} LSPWorkspaceEdit;
+
+void lsp_workspace_edit_free(LSPWorkspaceEdit *we);
+/* Distinct URIs touched, in first-seen order; returns how many (<= max). */
+int  lsp_workspace_edit_files(const LSPWorkspaceEdit *we, const char **out, int max);
+
+/* ── Signature help ─────────────────────────────────────────── */
+
+typedef struct {
+    char label[512];
+    int  param_start, param_end;   /* byte range of the active parameter, -1 if none */
+    int  signature_count, active_signature;
+    char doc[512];
+    bool valid;
+} LSPSignatureHelp;
+
+/* ── Code actions ───────────────────────────────────────────── */
+
+#define LSP_MAX_CODE_ACTIONS 32
+
+typedef struct {
+    char             title[160];
+    char             kind[64];
+    bool             preferred;
+    LSPWorkspaceEdit edit;
+    char            *command_json;   /* Command object to execute, or NULL */
+} LSPCodeAction;
+
+/* ── Document symbols ───────────────────────────────────────── */
+
+#define LSP_MAX_SYMBOLS 512
+
+typedef struct {
+    char name[128];
+    char detail[96];
+    int  kind;          /* LSP SymbolKind */
+    int  line, col;     /* selection start (UTF-16 column) */
+    int  depth;         /* nesting level for hierarchical results */
+} LSPSymbol;
+
+/* ── Server capabilities (from the initialize result) ───────── */
+
+typedef struct {
+    bool rename, formatting, signature_help, code_actions, document_symbols;
+    char signature_triggers[16];   /* e.g. "(," */
+} LSPServerCaps;
+
 /* ── Pending response types ─────────────────────────────────── */
 
 typedef enum {
@@ -93,8 +155,26 @@ typedef enum {
     LSP_RESP_HOVER,
     LSP_RESP_DEFINITION,
     LSP_RESP_REFERENCES,
-    LSP_RESP_INITIALIZE
+    LSP_RESP_INITIALIZE,
+    LSP_RESP_RENAME,
+    LSP_RESP_FORMATTING,
+    LSP_RESP_SIGNATURE,
+    LSP_RESP_CODE_ACTIONS,
+    LSP_RESP_SYMBOLS,
+    LSP_RESP_EXECUTE,
+    LSP_RESP_SHUTDOWN
 } LSPResponseType;
+
+/* Diagnostics are kept per document so switching tabs, or a server that
+   publishes for several files, never shows another file's problems. */
+typedef struct {
+    char           uri[LSP_MAX_URI];
+    LSPDiagnostic *items;
+    char         **raw;     /* original JSON of each diagnostic (for code actions) */
+    int            count;
+} LSPDiagSet;
+
+#define LSP_MAX_DIAG_FILES 64
 
 typedef struct {
     int             id;
@@ -145,6 +225,43 @@ typedef struct LSPClient {
 
     LSPReferencesResult references;
     bool                references_ready;
+
+    LSPServerCaps       caps;
+
+    /* Per-document diagnostics; diagnostics_uri names the last publish. */
+    LSPDiagSet          diag_sets[LSP_MAX_DIAG_FILES];
+    int                 diag_set_count;
+    char                diagnostics_uri[LSP_MAX_URI];
+    unsigned            diag_generation;   /* bumps on every publish */
+
+    LSPWorkspaceEdit    rename_edit;
+    bool                rename_ready;
+
+    LSPWorkspaceEdit    format_edit;
+    char                format_uri[LSP_MAX_URI];
+    bool                format_ready;
+
+    LSPSignatureHelp    signature;
+    bool                signature_ready;
+
+    LSPCodeAction       actions[LSP_MAX_CODE_ACTIONS];
+    int                 action_count;
+    bool                actions_ready;
+
+    LSPSymbol           symbols[LSP_MAX_SYMBOLS];
+    int                 symbol_count;
+    bool                symbols_ready;
+
+    /* workspace/applyEdit request from the server: apply, then answer with
+       lsp_reply_apply_edit(). */
+    LSPWorkspaceEdit    apply_edit;
+    char                apply_edit_label[128];
+    char                apply_edit_id[64];   /* raw JSON id to echo */
+    bool                apply_edit_ready;
+
+    /* Last error response (e.g. "cannot rename this symbol") */
+    char                last_error[256];
+    bool                error_ready;
 } LSPClient;
 
 /* ── Public API ─────────────────────────────────────────────── */
@@ -171,6 +288,31 @@ void lsp_request_definition(LSPClient *c, const char *uri,
                             int line, int col);
 void lsp_request_references(LSPClient *c, const char *uri,
                             int line, int col);
+
+/* Rename the symbol at (line, col) to new_name -> rename_edit / rename_ready */
+void lsp_request_rename(LSPClient *c, const char *uri, int line, int col,
+                        const char *new_name);
+/* Whole-document formatting -> format_edit / format_ready */
+void lsp_request_formatting(LSPClient *c, const char *uri, int tab_size,
+                            bool insert_spaces);
+/* Signature help at (line, col) -> signature / signature_ready */
+void lsp_request_signature_help(LSPClient *c, const char *uri, int line, int col);
+/* Code actions for a range, passing the diagnostics that overlap it */
+void lsp_request_code_actions(LSPClient *c, const char *uri, int start_line,
+                              int start_col, int end_line, int end_col);
+/* Document outline -> symbols / symbols_ready */
+void lsp_request_document_symbols(LSPClient *c, const char *uri);
+/* Run a code action's command (workspace/executeCommand). */
+void lsp_execute_command(LSPClient *c, const char *command_json);
+/* Answer the pending workspace/applyEdit request. */
+void lsp_reply_apply_edit(LSPClient *c, bool applied, const char *reason);
+void lsp_send_did_save(LSPClient *c, const char *uri);
+
+/* Diagnostics stored for a document (NULL/0 when none). */
+const LSPDiagnostic *lsp_diagnostics_for(const LSPClient *c, const char *uri, int *count);
+
+/* file:// URI -> path, with %XX decoding. Returns false for other schemes. */
+bool lsp_uri_to_path(const char *uri, char *path, size_t path_sz);
 
 /* Non-blocking poll: read and parse any available responses.
    Sets completion_ready / hover_ready / etc. flags. */

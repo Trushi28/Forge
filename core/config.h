@@ -4,8 +4,24 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <time.h>
+#include <stdio.h>
+#include "layout.h"
 
 #define FORGE_MAX_PATH 512
+
+/* ── Per-language overrides ([lang.<id>]) ───────────────────── */
+
+#define FORGE_MAX_LANGS 24
+
+typedef struct {
+    char name[32];        /* language id, e.g. "python"                  */
+    int  indent;          /* 0 = use [editor].tab_width                   */
+    int  use_spaces;      /* -1 = unset, 0 = tabs, 1 = spaces             */
+    char formatter[256];  /* shell command, $FILE is replaced (quoted)   */
+    char lsp[128];        /* server command; "off" disables, "" = auto   */
+    int  trim_trailing_whitespace; /* -1 unset                            */
+    int  final_newline;            /* -1 unset                            */
+} LangConfig;
 
 /* ── User-configurable settings ─────────────────────────────── */
 
@@ -43,48 +59,41 @@ typedef struct {
     char  hook_on_open[256];
     char  hook_on_close[256];
 
-    /* [lang.c] etc — per-language overrides */
-    int   lang_c_indent;
-    char  lang_c_formatter[256];
-    char  lang_c_lsp[64];
+    /* [lang.<id>] — per-language overrides (see lang.h for ids) */
+    LangConfig langs[FORGE_MAX_LANGS];
+    int   lang_count;
 
-    int   lang_python_indent;
-    char  lang_python_formatter[256];
-    char  lang_python_lsp[64];
+    /* [editor] save-time cleanup (per-language values override these) */
+    bool  trim_trailing_whitespace;
+    bool  final_newline;
+    bool  soft_wrap;
 
-    int   lang_rust_indent;
-    char  lang_rust_formatter[256];
-    char  lang_rust_lsp[64];
-    
     /* Slot-based UI widgets config */
     char  gutter_widgets[8][64];
     int   gutter_widget_count;
     
-    char  statusbar_widgets[8][64];
+#define STATUSBAR_MAX_FIELDS 12
+    char  statusbar_widgets[STATUSBAR_MAX_FIELDS][64];
     int   statusbar_widget_count;
     
-    char  bottombar_widgets[8][64];
-    int   bottombar_widget_count;
-    bool  bottombar_visible;
-    
-    char  topbar_widgets[8][64];
-    int   topbar_widget_count;
-    bool  topbar_visible;
-    
-    char  right_panel_widgets[8][64];
-    int   right_panel_widget_count;
-    bool  right_panel_visible;
-    int   right_panel_width;
+    /* Dock slots around the editor ([ui.slots.<name>], [ui] layout) */
+    SlotSpec slots[LAYOUT_MAX_SLOTS];
+    int   slot_count;
+    char  layout_name[32];      /* preset the slots started from */
+    bool  always_show_tabs;     /* [ui] tabs = "always" */
     int   split_ratio;          /* percentage allocated to the left split pane */
 
     /* [plugins] and [scripts] */
     bool  allow_plugin_workers;
     bool  allow_legacy_native_plugins;
+    bool  allow_plugin_read;        /* workers may read selection/line/text */
     bool  scripts_allow_shell;
+    bool  scripts_allow_project;    /* load <project>/scripts/user/ (.fs) */
 
     /* Internal */
     char  filepath[FORGE_MAX_PATH];
     time_t last_mtime;
+    time_t layout_mtime;        /* layout.toml next to config.toml */
 } ForgeConfig;
 
 /* Load config from path; returns 0 on success, -1 if file missing */
@@ -94,7 +103,22 @@ int  config_load(ForgeConfig *cfg, const char *path);
 void config_default(ForgeConfig *cfg);
 
 /* Check if file changed and reload; returns true if reloaded */
+/* layout.toml beside the config file (written by "Save Layout"). */
+const char *config_layout_path(const ForgeConfig *cfg);
+
 bool config_poll_reload(ForgeConfig *cfg);
+
+/* Per-language settings for a language id, or NULL when not configured. */
+const LangConfig *config_lang(const ForgeConfig *cfg, const char *lang_id);
+
+/* Effective indentation for a language: width and spaces-vs-tabs. */
+int  config_indent_width(const ForgeConfig *cfg, const char *lang_id);
+bool config_use_spaces(const ForgeConfig *cfg, const char *lang_id);
+bool config_trim_whitespace(const ForgeConfig *cfg, const char *lang_id);
+bool config_final_newline(const ForgeConfig *cfg, const char *lang_id);
+
+/* Load config from a string (used by tests). */
+void config_load_string(ForgeConfig *cfg, const char *text);
 
 /* Get the default config path (~/.config/forge/config.toml) */
 const char *config_default_path(void);

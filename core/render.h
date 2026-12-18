@@ -43,6 +43,22 @@ struct ForgeWidget {
 typedef struct RenderState {
     int   width, height;
     int   viewport_col;      /* zero-based terminal column of this view */
+    int   viewport_row;      /* zero-based terminal row of this view    */
+
+    /* Soft wrap: scroll_row is the first logical line shown and wrap_seg
+       the first of its visual rows. */
+    bool  soft_wrap;
+    int   wrap_seg;
+
+    /* Screen row -> (logical line, visual row of that line, byte range),
+       rebuilt every frame; used by blame, cursors and mouse mapping. */
+    int    *row_line;
+    int    *row_seg;
+    size_t *row_start, *row_end;
+    int     row_map_cap;
+    int     text_rows_last;  /* geometry of the last frame */
+    int     text_cols_last;
+    int     gutter_w_last;
     bool  clear_terminal;    /* full-screen clear on redraw */
     int   scroll_row;
     int   scroll_col;
@@ -84,8 +100,11 @@ typedef struct RenderState {
 
     /* Collab peer state */
     bool collab_active;
-    int  collab_peer_cursor_line;
-    int  collab_peer_cursor_col;
+    int  collab_peer_cursor_line;   /* 0-based line                     */
+    int  collab_peer_cursor_col;    /* byte column                       */
+    bool collab_peer_cursor_known;  /* the peer has reported a position  */
+    bool collab_peer_has_color;
+    unsigned char collab_peer_rgb[3];
 
     /* Multi-cursor */
     int  extra_cx[16];
@@ -103,6 +122,29 @@ typedef struct RenderState {
     bool insert_mode;
     bool visual_mode;
 
+    /* Bracket pair to highlight (line, byte col), when bracket_hl is set */
+    bool bracket_hl;
+    int  bracket_line[2], bracket_col[2];
+
+    /* Search matches to highlight: sorted byte ranges into the buffer. */
+    const struct TextMatch *search_hits;
+    long search_hit_count;
+    long search_hit_current;
+
+    /* Rows kept free under the text for the find bar; render_frame
+       reports the first such row (1-based) in bottom_reserved_row. */
+    int  bottom_reserved;
+    int  bottom_reserved_row;
+
+    /* Show a REC badge while a keyboard macro is being recorded */
+    bool macro_recording;
+    /* Segments from plugins and ForgeScript widgets, after the configured fields */
+    char   extra_status[8][96];
+    int    extra_status_count;
+
+    /* Line ending shown in the status bar */
+    bool crlf;
+
     /* Cached tree-sitter C highlights, refreshed by Buffer identity/revision. */
     uint64_t syntax_buffer_identity;
     uint64_t syntax_buffer_revision;
@@ -116,10 +158,32 @@ void ui_register_builtins(UIRegistry *ui);
 void render_init      (RenderState *r, int width, int height);
 void render_free      (RenderState *r);
 void render_resize    (RenderState *r, int width, int height);
+void render_sanitize_text(char *s);
 void render_set_status(RenderState *r, const char *fmt, ...);
 void render_set_theme (RenderState *r, ForgeTheme *theme);
 
 void render_frame     (RenderState *r, Buffer *b, UIRegistry *ui, int cx, int cy);
+
+/* Git timeline strip (3 rows) at screen row/col, `width` columns wide. */
+void render_timeline_at(RenderState *r, int row, int col, int width);
+
+/* Text rows drawn in the last frame. */
+int  render_text_rows(const RenderState *r);
+/* Screen position (1-based terminal row/col) of a buffer position, using
+   the last frame's layout; false when it is not on screen. */
+/* Scroll to keep (cx,cy) visible and build the screen-row map, without
+   drawing; render_frame calls it first. Returns whether the bottom
+   reserve (find bar) fits. */
+bool render_prepare_view(RenderState *r, Buffer *b, UIRegistry *ui, int cx, int cy);
+bool render_pos_to_screen(const RenderState *r, Buffer *b, int line, int byte_col,
+                          int *srow, int *scol);
+/* Buffer position under a terminal cell; false outside the text area. */
+bool render_screen_to_pos(const RenderState *r, Buffer *b, int srow, int scol,
+                          int *line, int *byte_col);
+/* Soft wrap: move by `delta` visual rows keeping *goal_col (set it to -1
+   to start from the cursor). Returns false when not wrapping. */
+bool render_visual_move(const RenderState *r, Buffer *b, int *line, int *byte_col,
+                        int delta, int *goal_col);
 
 /* Diagnostic management */
 void render_clear_diagnostics(RenderState *r);

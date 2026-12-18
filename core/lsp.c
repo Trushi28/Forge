@@ -105,9 +105,7 @@ static void jw_int(JsonWriter *w, int val) {
     jw_raw(w, tmp, n);
 }
 
-/* jw_null available if needed:
 static void jw_null(JsonWriter *w) { jw_str_raw(w, "null,"); }
-*/
 
 /* ══════════════════════════════════════════════════════════════
    Minimal JSON reader — recursive descent parser for responses
@@ -299,18 +297,25 @@ static JValue *jp_parse_number(JParser *p) {
     v->type = JV_INT;
     int sign = 1;
     if (p->src[p->pos] == '-') { sign = -1; p->pos++; }
-    int n = 0;
+    long long n = 0;
     while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos])) {
-        n = n * 10 + (p->src[p->pos] - '0');
+        if (n < INT_MAX) n = n * 10 + (p->src[p->pos] - '0'); /* saturate, no overflow */
         p->pos++;
     }
-    /* Skip decimal and fractional part if present */
+    if (n > INT_MAX) n = INT_MAX;
+    /* Skip fraction and exponent: LSP positions are integers. */
     if (p->pos < p->len && p->src[p->pos] == '.') {
         p->pos++;
         while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos]))
             p->pos++;
     }
-    v->i = sign * n;
+    if (p->pos < p->len && (p->src[p->pos] == 'e' || p->src[p->pos] == 'E')) {
+        p->pos++;
+        if (p->pos < p->len && (p->src[p->pos] == '+' || p->src[p->pos] == '-')) p->pos++;
+        while (p->pos < p->len && isdigit((unsigned char)p->src[p->pos]))
+            p->pos++;
+    }
+    v->i = sign * (int)n;
     return v;
 }
 
@@ -410,6 +415,49 @@ static const char *jv_str(JValue *v) {
 
 static int jv_int(JValue *v) {
     return (v && v->type == JV_INT) ? v->i : 0;
+}
+
+static bool jv_truthy(JValue *v) {
+    if (!v) return false;
+    if (v->type == JV_BOOL) return v->b;
+    return v->type == JV_OBJECT; /* "provider": {options} means supported */
+}
+
+/* Write a parsed value back out (code-action commands, request ids,
+   diagnostics). Every value is followed by ',' as in the rest of jw_*. */
+static void jw_value(JsonWriter *w, JValue *v, int depth) {
+    if (!v || depth > 64) { jw_null(w); return; }
+    switch (v->type) {
+    case JV_NULL:   jw_null(w); break;
+    case JV_BOOL:   jw_str_raw(w, v->b ? "true," : "false,"); break;
+    case JV_INT:    jw_int(w, v->i); break;
+    case JV_STRING: jw_string(w, v->s ? v->s : ""); break;
+    case JV_ARRAY:
+        jw_arr_start(w);
+        for (int i = 0; i < v->arr.count; i++) jw_value(w, v->arr.items[i], depth + 1);
+        jw_arr_end(w); jw_str_raw(w, ",");
+        break;
+    case JV_OBJECT:
+        jw_obj_start(w);
+        for (JKV *kv = v->obj; kv; kv = kv->next) {
+            jw_string(w, kv->key ? kv->key : "");
+            w->buf[w->len - 1] = ':';   /* "key", -> "key": */
+            jw_value(w, kv->val, depth + 1);
+        }
+        jw_obj_end(w); jw_str_raw(w, ",");
+        break;
+    }
+}
+
+/* Serialize to a heap string without the trailing comma. */
+static char *jv_to_json(JValue *v) {
+    JsonWriter w;
+    jw_init(&w);
+    jw_value(&w, v, 0);
+    if (w.len > 0 && w.buf[w.len - 1] == ',') w.len--;
+    jw_grow(&w, 1);
+    w.buf[w.len] = '\0';
+    return w.buf;
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -769,7 +817,24 @@ LSPClient *lsp_start(const char *server_cmd, const char *root_path) {
         jw_obj_start(&w);
           jw_key(&w, "didSave"); jw_str_raw(&w, "true,");
         jw_obj_end(&w); jw_str_raw(&w, ",");
+        jw_key(&w, "references"); jw_str_raw(&w, "{},");
+        jw_key(&w, "rename"); jw_str_raw(&w, "{\"prepareSupport\":false},");
+        jw_key(&w, "formatting"); jw_str_raw(&w, "{},");
+        jw_key(&w, "signatureHelp");
+        jw_str_raw(&w, "{\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],"
+                       "\"parameterInformation\":{\"labelOffsetSupport\":true},"
+                       "\"activeParameterSupport\":true}},");
+        jw_key(&w, "codeAction");
+        jw_str_raw(&w, "{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":"
+                       "[\"\",\"quickfix\",\"refactor\",\"refactor.extract\",\"refactor.inline\","
+                       "\"refactor.rewrite\",\"source\",\"source.organizeImports\"]}},"
+                       "\"isPreferredSupport\":true},");
+        jw_key(&w, "documentSymbol");
+        jw_str_raw(&w, "{\"hierarchicalDocumentSymbolSupport\":true},");
       jw_obj_end(&w); jw_str_raw(&w, ",");
+      jw_key(&w, "workspace");
+      jw_str_raw(&w, "{\"applyEdit\":true,\"workspaceEdit\":{\"documentChanges\":true},"
+                     "\"configuration\":true},");
     jw_obj_end(&w); jw_str_raw(&w, ",");
     jw_obj_end(&w);
 
@@ -777,6 +842,23 @@ LSPClient *lsp_start(const char *server_cmd, const char *root_path) {
     jw_free(&w);
 
     return c;
+}
+
+static void diag_set_clear(LSPDiagSet *ds);
+
+/* Heap-owned results (diagnostics, edits, code actions). */
+static void lsp_client_free_results(LSPClient *c) {
+    for (int i = 0; i < c->diag_set_count; i++) diag_set_clear(&c->diag_sets[i]);
+    c->diag_set_count = 0;
+    lsp_workspace_edit_free(&c->rename_edit);
+    lsp_workspace_edit_free(&c->format_edit);
+    lsp_workspace_edit_free(&c->apply_edit);
+    for (int i = 0; i < c->action_count; i++) {
+        lsp_workspace_edit_free(&c->actions[i].edit);
+        free(c->actions[i].command_json);
+        c->actions[i].command_json = NULL;
+    }
+    c->action_count = 0;
 }
 
 void lsp_stop(LSPClient *c) {
@@ -801,6 +883,7 @@ void lsp_stop(LSPClient *c) {
         (void)waitpid(c->child_pid, &status, 0);
     }
     free(c->read_buf);
+    lsp_client_free_results(c);
     free(c);
 }
 
@@ -950,6 +1033,498 @@ void lsp_request_references(LSPClient *c, const char *uri,
     lsp_send_request(c, "textDocument/references", w.buf, w.len,
                      LSP_RESP_REFERENCES);
     jw_free(&w);
+}
+
+void lsp_request_rename(LSPClient *c, const char *uri, int line, int col,
+                        const char *new_name) {
+    if (!c || !c->running || !c->initialized || !new_name) return;
+    JsonWriter w;
+    jw_init(&w);
+    build_text_document_position(&w, uri, line, col);
+    w.len--;                      /* reopen the object: drop '}' */
+    jw_str_raw(&w, ",");
+    jw_key(&w, "newName"); jw_string(&w, new_name);
+    jw_obj_end(&w);
+    lsp_workspace_edit_free(&c->rename_edit);
+    c->rename_ready = false;
+    lsp_send_request(c, "textDocument/rename", w.buf, w.len, LSP_RESP_RENAME);
+    jw_free(&w);
+}
+
+void lsp_request_formatting(LSPClient *c, const char *uri, int tab_size,
+                            bool insert_spaces) {
+    if (!c || !c->running || !c->initialized) return;
+    JsonWriter w;
+    jw_init(&w);
+    jw_obj_start(&w);
+    jw_key(&w, "textDocument");
+    jw_obj_start(&w); jw_key(&w, "uri"); jw_string(&w, uri); jw_obj_end(&w); jw_str_raw(&w, ",");
+    jw_key(&w, "options");
+    jw_obj_start(&w);
+      jw_key(&w, "tabSize"); jw_int(&w, tab_size > 0 ? tab_size : 4);
+      jw_key(&w, "insertSpaces"); jw_str_raw(&w, insert_spaces ? "true," : "false,");
+    jw_obj_end(&w); jw_str_raw(&w, ",");
+    jw_obj_end(&w);
+    lsp_workspace_edit_free(&c->format_edit);
+    snprintf(c->format_uri, sizeof(c->format_uri), "%s", uri);
+    c->format_ready = false;
+    lsp_send_request(c, "textDocument/formatting", w.buf, w.len, LSP_RESP_FORMATTING);
+    jw_free(&w);
+}
+
+void lsp_request_signature_help(LSPClient *c, const char *uri, int line, int col) {
+    if (!c || !c->running || !c->initialized) return;
+    JsonWriter w;
+    jw_init(&w);
+    build_text_document_position(&w, uri, line, col);
+    lsp_send_request(c, "textDocument/signatureHelp", w.buf, w.len, LSP_RESP_SIGNATURE);
+    jw_free(&w);
+}
+
+static const LSPDiagSet *diag_set_for(const LSPClient *c, const char *uri) {
+    for (int i = 0; i < c->diag_set_count; i++)
+        if (strcmp(c->diag_sets[i].uri, uri) == 0) return &c->diag_sets[i];
+    return NULL;
+}
+
+void lsp_request_code_actions(LSPClient *c, const char *uri, int start_line,
+                              int start_col, int end_line, int end_col) {
+    if (!c || !c->running || !c->initialized) return;
+    JsonWriter w;
+    jw_init(&w);
+    jw_obj_start(&w);
+    jw_key(&w, "textDocument");
+    jw_obj_start(&w); jw_key(&w, "uri"); jw_string(&w, uri); jw_obj_end(&w); jw_str_raw(&w, ",");
+    jw_key(&w, "range");
+    jw_obj_start(&w);
+      jw_key(&w, "start");
+      jw_obj_start(&w); jw_key(&w, "line"); jw_int(&w, start_line);
+      jw_key(&w, "character"); jw_int(&w, start_col); jw_obj_end(&w); jw_str_raw(&w, ",");
+      jw_key(&w, "end");
+      jw_obj_start(&w); jw_key(&w, "line"); jw_int(&w, end_line);
+      jw_key(&w, "character"); jw_int(&w, end_col); jw_obj_end(&w); jw_str_raw(&w, ",");
+    jw_obj_end(&w); jw_str_raw(&w, ",");
+    /* Diagnostics overlapping the range, as the server sent them. */
+    jw_key(&w, "context");
+    jw_obj_start(&w);
+    jw_key(&w, "diagnostics");
+    jw_arr_start(&w);
+    const LSPDiagSet *ds = diag_set_for(c, uri);
+    for (int i = 0; ds && i < ds->count; i++) {
+        const LSPDiagnostic *d = &ds->items[i];
+        if (d->end_line < start_line || d->start_line > end_line) continue;
+        if (ds->raw && ds->raw[i]) { jw_str_raw(&w, ds->raw[i]); jw_str_raw(&w, ","); }
+    }
+    jw_arr_end(&w); jw_str_raw(&w, ",");
+    jw_obj_end(&w); jw_str_raw(&w, ",");
+    jw_obj_end(&w);
+    for (int i = 0; i < c->action_count; i++) {
+        lsp_workspace_edit_free(&c->actions[i].edit);
+        free(c->actions[i].command_json);
+        c->actions[i].command_json = NULL;
+    }
+    c->action_count = 0;
+    c->actions_ready = false;
+    lsp_send_request(c, "textDocument/codeAction", w.buf, w.len, LSP_RESP_CODE_ACTIONS);
+    jw_free(&w);
+}
+
+void lsp_request_document_symbols(LSPClient *c, const char *uri) {
+    if (!c || !c->running || !c->initialized) return;
+    JsonWriter w;
+    jw_init(&w);
+    jw_obj_start(&w);
+    jw_key(&w, "textDocument");
+    jw_obj_start(&w); jw_key(&w, "uri"); jw_string(&w, uri); jw_obj_end(&w); jw_str_raw(&w, ",");
+    jw_obj_end(&w);
+    c->symbols_ready = false;
+    lsp_send_request(c, "textDocument/documentSymbol", w.buf, w.len, LSP_RESP_SYMBOLS);
+    jw_free(&w);
+}
+
+void lsp_execute_command(LSPClient *c, const char *command_json) {
+    if (!c || !c->running || !c->initialized || !command_json) return;
+    /* Command = {title, command, arguments}; executeCommand wants
+       {command, arguments}. Re-parse and copy those two fields. */
+    int len = (int)strlen(command_json);
+    JsonArena *arena = ja_new(len * 2 + 1024);
+    JParser parser = { .src = command_json, .pos = 0, .len = len, .arena = arena };
+    JValue *cmd = jp_parse(&parser);
+    if (cmd && cmd->type == JV_OBJECT && jv_get(cmd, "command")) {
+        JsonWriter w;
+        jw_init(&w);
+        jw_obj_start(&w);
+        jw_key(&w, "command"); jw_value(&w, jv_get(cmd, "command"), 0);
+        JValue *args = jv_get(cmd, "arguments");
+        if (args) { jw_key(&w, "arguments"); jw_value(&w, args, 0); }
+        jw_obj_end(&w);
+        lsp_send_request(c, "workspace/executeCommand", w.buf, w.len, LSP_RESP_EXECUTE);
+        jw_free(&w);
+    }
+    ja_free(arena);
+}
+
+static void lsp_send_response(LSPClient *c, const char *id_json, const char *result_json) {
+    JsonWriter w;
+    jw_init(&w);
+    jw_obj_start(&w);
+    jw_key(&w, "jsonrpc"); jw_string(&w, "2.0");
+    jw_key(&w, "id"); jw_str_raw(&w, id_json); jw_str_raw(&w, ",");
+    jw_key(&w, "result"); jw_str_raw(&w, result_json); jw_str_raw(&w, ",");
+    jw_obj_end(&w);
+    lsp_send_raw(c, w.buf, w.len);
+    jw_free(&w);
+}
+
+static void lsp_send_error_response(LSPClient *c, const char *id_json, int code,
+                                    const char *message) {
+    JsonWriter w;
+    jw_init(&w);
+    jw_obj_start(&w);
+    jw_key(&w, "jsonrpc"); jw_string(&w, "2.0");
+    jw_key(&w, "id"); jw_str_raw(&w, id_json); jw_str_raw(&w, ",");
+    jw_key(&w, "error");
+    jw_obj_start(&w);
+      jw_key(&w, "code"); jw_int(&w, code);
+      jw_key(&w, "message"); jw_string(&w, message);
+    jw_obj_end(&w); jw_str_raw(&w, ",");
+    jw_obj_end(&w);
+    lsp_send_raw(c, w.buf, w.len);
+    jw_free(&w);
+}
+
+void lsp_reply_apply_edit(LSPClient *c, bool applied, const char *reason) {
+    if (!c || !c->apply_edit_id[0]) return;
+    if (c->running) {
+        JsonWriter w;
+        jw_init(&w);
+        jw_obj_start(&w);
+        jw_key(&w, "applied"); jw_str_raw(&w, applied ? "true," : "false,");
+        if (!applied && reason) { jw_key(&w, "failureReason"); jw_string(&w, reason); }
+        jw_obj_end(&w);
+        jw_grow(&w, 1);
+        w.buf[w.len] = '\0';
+        lsp_send_response(c, c->apply_edit_id, w.buf);
+        jw_free(&w);
+    }
+    c->apply_edit_id[0] = '\0';
+    c->apply_edit_ready = false;
+    lsp_workspace_edit_free(&c->apply_edit);
+}
+
+void lsp_send_did_save(LSPClient *c, const char *uri) {
+    if (!c || !c->running || !c->initialized || !uri || !uri[0]) return;
+    JsonWriter w;
+    jw_init(&w);
+    jw_obj_start(&w);
+    jw_key(&w, "textDocument");
+    jw_obj_start(&w); jw_key(&w, "uri"); jw_string(&w, uri); jw_obj_end(&w); jw_str_raw(&w, ",");
+    jw_obj_end(&w);
+    lsp_send_notification(c, "textDocument/didSave", w.buf, w.len);
+    jw_free(&w);
+}
+
+const LSPDiagnostic *lsp_diagnostics_for(const LSPClient *c, const char *uri, int *count) {
+    *count = 0;
+    if (!c || !uri || !uri[0]) return NULL;
+    const LSPDiagSet *ds = diag_set_for(c, uri);
+    if (!ds) return NULL;
+    *count = ds->count;
+    return ds->items;
+}
+
+bool lsp_uri_to_path(const char *uri, char *path, size_t path_sz) {
+    if (!uri || !path || path_sz == 0) return false;
+    path[0] = '\0';
+    if (strncmp(uri, "file://", 7) != 0) return false;
+    const char *p = uri + 7;
+    if (strncmp(p, "localhost/", 10) == 0) p += 9;
+    size_t o = 0;
+    while (*p && o + 1 < path_sz) {
+        if (p[0] == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            char hex[3] = { p[1], p[2], 0 };
+            char ch = (char)strtol(hex, NULL, 16);
+            if (ch == '\0') return false;  /* never decode to an embedded NUL */
+            path[o++] = ch;
+            p += 3;
+        } else {
+            path[o++] = *p++;
+        }
+    }
+    path[o] = '\0';
+    return *p == '\0' && o > 0;
+}
+
+/* ── Workspace edits ─────────────────────────────────────────── */
+
+void lsp_workspace_edit_free(LSPWorkspaceEdit *we) {
+    if (!we) return;
+    for (int i = 0; i < we->count; i++) free(we->edits[i].new_text);
+    free(we->edits);
+    memset(we, 0, sizeof(*we));
+}
+
+int lsp_workspace_edit_files(const LSPWorkspaceEdit *we, const char **out, int max) {
+    int n = 0;
+    for (int i = 0; we && i < we->count; i++) {
+        bool seen = false;
+        for (int k = 0; k < n; k++)
+            if (strcmp(out[k], we->edits[i].uri) == 0) { seen = true; break; }
+        if (seen) continue;
+        if (n >= max) break;
+        out[n++] = we->edits[i].uri;
+    }
+    return n;
+}
+
+static bool read_range(JValue *range, int *sl, int *sc, int *el, int *ec) {
+    if (!range || range->type != JV_OBJECT) return false;
+    JValue *a = jv_get(range, "start"), *b = jv_get(range, "end");
+    if (!a || !b || a->type != JV_OBJECT || b->type != JV_OBJECT) return false;
+    *sl = jv_int(jv_get(a, "line"));
+    *sc = jv_int(jv_get(a, "character"));
+    *el = jv_int(jv_get(b, "line"));
+    *ec = jv_int(jv_get(b, "character"));
+    return *sl >= 0 && *sc >= 0 && *el >= 0 && *ec >= 0;
+}
+
+#define LSP_MAX_EDITS 100000
+
+static void add_text_edits(LSPWorkspaceEdit *we, const char *uri, JValue *edits) {
+    if (!edits || edits->type != JV_ARRAY) return;
+    for (int i = 0; i < edits->arr.count; i++) {
+        JValue *e = edits->arr.items[i];
+        if (!e || e->type != JV_OBJECT) continue;
+        int sl, sc, el, ec;
+        if (!read_range(jv_get(e, "range"), &sl, &sc, &el, &ec)) continue;
+        JValue *nt = jv_get(e, "newText");
+        if (!nt || nt->type != JV_STRING) continue;
+        if (we->count >= LSP_MAX_EDITS) { we->unsupported = true; return; }
+        if (we->count == we->cap) {
+            int ncap = we->cap ? we->cap * 2 : 16;
+            LSPTextEdit *ne = realloc(we->edits, (size_t)ncap * sizeof(*ne));
+            if (!ne) return;
+            we->edits = ne;
+            we->cap = ncap;
+        }
+        LSPTextEdit *te = &we->edits[we->count];
+        memset(te, 0, sizeof(*te));
+        snprintf(te->uri, sizeof(te->uri), "%s", uri);
+        te->start_line = sl; te->start_col = sc;
+        te->end_line = el; te->end_col = ec;
+        te->new_text = strdup(nt->s ? nt->s : "");
+        if (!te->new_text) return;
+        we->count++;
+    }
+}
+
+static void parse_workspace_edit(JValue *v, LSPWorkspaceEdit *we) {
+    memset(we, 0, sizeof(*we));
+    if (!v || v->type != JV_OBJECT) return;
+    JValue *dc = jv_get(v, "documentChanges");
+    if (dc && dc->type == JV_ARRAY) {
+        for (int i = 0; i < dc->arr.count; i++) {
+            JValue *ch = dc->arr.items[i];
+            if (!ch || ch->type != JV_OBJECT) continue;
+            if (jv_get(ch, "kind")) { we->unsupported = true; continue; } /* create/rename/delete */
+            JValue *td = jv_get(ch, "textDocument");
+            const char *uri = jv_str(jv_get(td, "uri"));
+            if (uri[0]) add_text_edits(we, uri, jv_get(ch, "edits"));
+        }
+        return;
+    }
+    JValue *changes = jv_get(v, "changes");
+    if (changes && changes->type == JV_OBJECT)
+        for (JKV *kv = changes->obj; kv; kv = kv->next)
+            if (kv->key && kv->key[0]) add_text_edits(we, kv->key, kv->val);
+}
+
+/* UTF-16 offset into a UTF-8 string -> byte offset (signature labels). */
+static int utf16_to_byte(const char *s, int units) {
+    int i = 0, u = 0;
+    while (s[i] && u < units) {
+        unsigned char ch = (unsigned char)s[i];
+        int len = ch < 0x80 ? 1 : ch < 0xE0 ? 2 : ch < 0xF0 ? 3 : 4;
+        for (int k = 1; k < len; k++) if (!s[i + k]) { len = k; break; }
+        u += len == 4 ? 2 : 1;
+        i += len;
+    }
+    return i;
+}
+
+static void handle_signature_response(LSPClient *c, JValue *result) {
+    c->signature_ready = true;
+    memset(&c->signature, 0, sizeof(c->signature));
+    c->signature.param_start = c->signature.param_end = -1;
+    if (!result || result->type != JV_OBJECT) return;
+    JValue *sigs = jv_get(result, "signatures");
+    if (!sigs || sigs->type != JV_ARRAY || sigs->arr.count == 0) return;
+    int active = jv_int(jv_get(result, "activeSignature"));
+    if (active < 0 || active >= sigs->arr.count) active = 0;
+    JValue *sig = sigs->arr.items[active];
+    if (!sig || sig->type != JV_OBJECT) return;
+    const char *label = jv_str(jv_get(sig, "label"));
+    snprintf(c->signature.label, sizeof(c->signature.label), "%s", label);
+    c->signature.signature_count = sigs->arr.count;
+    c->signature.active_signature = active;
+    JValue *doc = jv_get(sig, "documentation");
+    const char *dtext = doc && doc->type == JV_OBJECT ? jv_str(jv_get(doc, "value")) : jv_str(doc);
+    snprintf(c->signature.doc, sizeof(c->signature.doc), "%s", dtext);
+    JValue *ap = jv_get(sig, "activeParameter");
+    if (!ap) ap = jv_get(result, "activeParameter");
+    int pi = jv_int(ap);
+    JValue *params = jv_get(sig, "parameters");
+    if (params && params->type == JV_ARRAY && pi >= 0 && pi < params->arr.count) {
+        JValue *pl = jv_get(params->arr.items[pi], "label");
+        int llen = (int)strlen(c->signature.label);
+        if (pl && pl->type == JV_ARRAY && pl->arr.count == 2) {
+            int a = utf16_to_byte(c->signature.label, jv_int(pl->arr.items[0]));
+            int b = utf16_to_byte(c->signature.label, jv_int(pl->arr.items[1]));
+            if (a <= b && b <= llen) { c->signature.param_start = a; c->signature.param_end = b; }
+        } else if (pl && pl->type == JV_STRING && pl->s[0]) {
+            const char *open = strchr(c->signature.label, '(');
+            const char *hit = strstr(open ? open : c->signature.label, pl->s);
+            if (hit) {
+                c->signature.param_start = (int)(hit - c->signature.label);
+                c->signature.param_end = c->signature.param_start + (int)strlen(pl->s);
+            }
+        }
+    }
+    c->signature.valid = c->signature.label[0] != '\0';
+}
+
+static void handle_code_actions_response(LSPClient *c, JValue *result) {
+    c->actions_ready = true;
+    c->action_count = 0;
+    if (!result || result->type != JV_ARRAY) return;
+    for (int i = 0; i < result->arr.count && c->action_count < LSP_MAX_CODE_ACTIONS; i++) {
+        JValue *a = result->arr.items[i];
+        if (!a || a->type != JV_OBJECT) continue;
+        LSPCodeAction *ca = &c->actions[c->action_count];
+        memset(ca, 0, sizeof(*ca));
+        snprintf(ca->title, sizeof(ca->title), "%s", jv_str(jv_get(a, "title")));
+        if (!ca->title[0]) continue;
+        JValue *cmd = jv_get(a, "command");
+        if (cmd && cmd->type == JV_STRING) {
+            /* A bare Command: {title, command, arguments} */
+            ca->command_json = jv_to_json(a);
+        } else {
+            snprintf(ca->kind, sizeof(ca->kind), "%s", jv_str(jv_get(a, "kind")));
+            JValue *pref = jv_get(a, "isPreferred");
+            ca->preferred = pref && pref->type == JV_BOOL && pref->b;
+            JValue *edit = jv_get(a, "edit");
+            if (edit) parse_workspace_edit(edit, &ca->edit);
+            if (cmd && cmd->type == JV_OBJECT) ca->command_json = jv_to_json(cmd);
+            if (jv_get(a, "disabled")) {      /* shown by some servers; not runnable */
+                lsp_workspace_edit_free(&ca->edit);
+                free(ca->command_json);
+                ca->command_json = NULL;
+                continue;
+            }
+        }
+        c->action_count++;
+    }
+    /* Preferred fixes first, otherwise keep the server's order. */
+    for (int i = 1; i < c->action_count; i++) {
+        LSPCodeAction tmp = c->actions[i];
+        int j = i - 1;
+        while (j >= 0 && tmp.preferred && !c->actions[j].preferred) {
+            c->actions[j + 1] = c->actions[j];
+            j--;
+        }
+        c->actions[j + 1] = tmp;
+    }
+}
+
+static void add_symbols(LSPClient *c, JValue *arr, int depth) {
+    if (!arr || arr->type != JV_ARRAY || depth > 16) return;
+    for (int i = 0; i < arr->arr.count && c->symbol_count < LSP_MAX_SYMBOLS; i++) {
+        JValue *s = arr->arr.items[i];
+        if (!s || s->type != JV_OBJECT) continue;
+        LSPSymbol *sym = &c->symbols[c->symbol_count];
+        memset(sym, 0, sizeof(*sym));
+        snprintf(sym->name, sizeof(sym->name), "%s", jv_str(jv_get(s, "name")));
+        if (!sym->name[0]) continue;
+        snprintf(sym->detail, sizeof(sym->detail), "%s", jv_str(jv_get(s, "detail")));
+        sym->kind = jv_int(jv_get(s, "kind"));
+        sym->depth = depth;
+        int sl = 0, sc = 0, el, ec;
+        JValue *range = jv_get(s, "selectionRange");
+        if (!range) range = jv_get(s, "range");
+        if (!range) {
+            JValue *loc = jv_get(s, "location");           /* SymbolInformation */
+            range = loc ? jv_get(loc, "range") : NULL;
+            const char *container = jv_str(jv_get(s, "containerName"));
+            if (container[0] && !sym->detail[0])
+                snprintf(sym->detail, sizeof(sym->detail), "%s", container);
+        }
+        read_range(range, &sl, &sc, &el, &ec);
+        sym->line = sl;
+        sym->col = sc;
+        c->symbol_count++;
+        add_symbols(c, jv_get(s, "children"), depth + 1);
+    }
+}
+
+static void handle_initialize_result(LSPClient *c, JValue *result) {
+    JValue *caps = result ? jv_get(result, "capabilities") : NULL;
+    memset(&c->caps, 0, sizeof(c->caps));
+    if (!caps) return;
+    c->caps.rename = jv_truthy(jv_get(caps, "renameProvider"));
+    c->caps.formatting = jv_truthy(jv_get(caps, "documentFormattingProvider"));
+    c->caps.code_actions = jv_truthy(jv_get(caps, "codeActionProvider"));
+    c->caps.document_symbols = jv_truthy(jv_get(caps, "documentSymbolProvider"));
+    JValue *sh = jv_get(caps, "signatureHelpProvider");
+    c->caps.signature_help = sh && sh->type == JV_OBJECT;
+    JValue *tc = sh ? jv_get(sh, "triggerCharacters") : NULL;
+    int n = 0;
+    for (int i = 0; tc && tc->type == JV_ARRAY && i < tc->arr.count; i++) {
+        const char *t = jv_str(tc->arr.items[i]);
+        if (strlen(t) == 1 && n + 1 < (int)sizeof(c->caps.signature_triggers))
+            c->caps.signature_triggers[n++] = t[0];
+    }
+    if (c->caps.signature_help && n == 0) { c->caps.signature_triggers[n++] = '('; c->caps.signature_triggers[n++] = ','; }
+    c->caps.signature_triggers[n] = '\0';
+}
+
+/* Requests the server sends us. Unknown ones get "method not found" so the
+   server never waits forever. */
+static void handle_server_request(LSPClient *c, JValue *id, const char *method, JValue *params) {
+    char *id_json = jv_to_json(id);
+    if (!id_json) return;
+    if (strcmp(method, "workspace/applyEdit") == 0) {
+        if (c->apply_edit_id[0] || strlen(id_json) >= sizeof(c->apply_edit_id)) {
+            lsp_send_response(c, id_json, "{\"applied\":false,\"failureReason\":\"busy\"}");
+        } else {
+            lsp_workspace_edit_free(&c->apply_edit);
+            parse_workspace_edit(params ? jv_get(params, "edit") : NULL, &c->apply_edit);
+            snprintf(c->apply_edit_label, sizeof(c->apply_edit_label), "%s",
+                     params ? jv_str(jv_get(params, "label")) : "");
+            snprintf(c->apply_edit_id, sizeof(c->apply_edit_id), "%s", id_json);
+            c->apply_edit_ready = true;
+        }
+    } else if (strcmp(method, "workspace/configuration") == 0) {
+        /* No per-server settings yet: one null per requested item. */
+        JValue *items = params ? jv_get(params, "items") : NULL;
+        int n = items && items->type == JV_ARRAY ? items->arr.count : 0;
+        if (n > 256) n = 256;
+        char res[256 * 5 + 3];
+        int o = 0;
+        res[o++] = '[';
+        for (int i = 0; i < n; i++) o += snprintf(res + o, sizeof(res) - (size_t)o, "%snull", i ? "," : "");
+        res[o++] = ']';
+        res[o] = '\0';
+        lsp_send_response(c, id_json, res);
+    } else if (strcmp(method, "window/workDoneProgress/create") == 0 ||
+               strcmp(method, "client/registerCapability") == 0 ||
+               strcmp(method, "client/unregisterCapability") == 0 ||
+               strcmp(method, "window/showMessageRequest") == 0 ||
+               strcmp(method, "workspace/workspaceFolders") == 0) {
+        lsp_send_response(c, id_json, "null");
+    } else {
+        lsp_send_error_response(c, id_json, -32601, "method not supported by Forge");
+    }
+    free(id_json);
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -1104,13 +1679,63 @@ static void handle_references_response(LSPClient *c, JValue *result) {
     c->references.valid = (c->references.count > 0);
 }
 
+static void diag_set_clear(LSPDiagSet *ds) {
+    for (int i = 0; ds->raw && i < ds->count; i++) free(ds->raw[i]);
+    free(ds->raw);
+    free(ds->items);
+    ds->raw = NULL;
+    ds->items = NULL;
+    ds->count = 0;
+}
+
+static void store_diagnostics(LSPClient *c, const char *uri, JValue *diags) {
+    LSPDiagSet *ds = (LSPDiagSet *)diag_set_for(c, uri);
+    if (!ds) {
+        if (c->diag_set_count < LSP_MAX_DIAG_FILES) {
+            ds = &c->diag_sets[c->diag_set_count++];
+        } else {
+            /* Full: drop the oldest file's set. */
+            diag_set_clear(&c->diag_sets[0]);
+            memmove(&c->diag_sets[0], &c->diag_sets[1],
+                    (LSP_MAX_DIAG_FILES - 1) * sizeof(LSPDiagSet));
+            ds = &c->diag_sets[LSP_MAX_DIAG_FILES - 1];
+        }
+        memset(ds, 0, sizeof(*ds));
+        snprintf(ds->uri, sizeof(ds->uri), "%s", uri);
+    }
+    diag_set_clear(ds);
+    int n = diags && diags->type == JV_ARRAY ? diags->arr.count : 0;
+    if (n > LSP_MAX_DIAGNOSTICS) n = LSP_MAX_DIAGNOSTICS;
+    if (n == 0) return;
+    ds->items = calloc((size_t)n, sizeof(LSPDiagnostic));
+    ds->raw = calloc((size_t)n, sizeof(char *));
+    if (!ds->items || !ds->raw) { diag_set_clear(ds); return; }
+    for (int i = 0; i < n; i++) {
+        JValue *d = diags->arr.items[i];
+        if (!d || d->type != JV_OBJECT) continue;
+        LSPDiagnostic *ld = &ds->items[ds->count];
+        read_range(jv_get(d, "range"), &ld->start_line, &ld->start_col,
+                   &ld->end_line, &ld->end_col);
+        ld->severity = jv_int(jv_get(d, "severity"));
+        if (ld->severity == 0) ld->severity = LSP_DIAG_ERROR;
+        snprintf(ld->message, sizeof(ld->message), "%s", jv_str(jv_get(d, "message")));
+        ds->raw[ds->count] = jv_to_json(d);
+        ds->count++;
+    }
+}
+
 static void handle_diagnostics_notification(LSPClient *c, JValue *params) {
     if (!params || params->type != JV_OBJECT) return;
+
+    const char *uri = jv_str(jv_get(params, "uri"));
+    JValue *diags = jv_get(params, "diagnostics");
+    if (uri[0]) store_diagnostics(c, uri, diags);
+    snprintf(c->diagnostics_uri, sizeof(c->diagnostics_uri), "%s", uri);
+    c->diag_generation++;
 
     c->diagnostic_count = 0;
     c->diagnostics_ready = true;
 
-    JValue *diags = jv_get(params, "diagnostics");
     if (!diags || diags->type != JV_ARRAY) return;
 
     for (int i = 0; i < diags->arr.count && c->diagnostic_count < LSP_MAX_DIAGNOSTICS; i++) {
@@ -1156,18 +1781,53 @@ static void handle_message(LSPClient *c, const char *json, int json_len) {
     JValue *id_v     = jv_get(root, "id");
     JValue *method_v = jv_get(root, "method");
 
-    if (id_v && id_v->type == JV_INT) {
+    if (id_v && method_v && method_v->type == JV_STRING) {
+        /* A request from the server (applyEdit, configuration, ...) */
+        handle_server_request(c, id_v, method_v->s, jv_get(root, "params"));
+    } else if (id_v && id_v->type == JV_INT) {
         /* Response to a request */
         int id = id_v->i;
         LSPResponseType rtype = find_pending_type(c, id);
 
         JValue *result = jv_get(root, "result");
+        JValue *error = jv_get(root, "error");
+        if (error && error->type == JV_OBJECT && rtype != LSP_RESP_NONE &&
+            rtype != LSP_RESP_COMPLETION && rtype != LSP_RESP_HOVER) {
+            /* Surface failures the user asked for (rename, format, ...). */
+            snprintf(c->last_error, sizeof(c->last_error), "%s",
+                     jv_str(jv_get(error, "message")));
+            if (!c->last_error[0]) snprintf(c->last_error, sizeof(c->last_error), "request failed");
+            c->error_ready = true;
+            result = NULL;
+        }
 
         switch (rtype) {
             case LSP_RESP_INITIALIZE:
+                handle_initialize_result(c, result);
                 c->initialized = true;
                 /* Send initialized notification */
                 lsp_send_notification(c, "initialized", "{}", 2);
+                break;
+            case LSP_RESP_RENAME:
+                lsp_workspace_edit_free(&c->rename_edit);
+                parse_workspace_edit(result, &c->rename_edit);
+                c->rename_ready = !error;
+                break;
+            case LSP_RESP_FORMATTING:
+                lsp_workspace_edit_free(&c->format_edit);
+                add_text_edits(&c->format_edit, c->format_uri, result);
+                c->format_ready = !error;
+                break;
+            case LSP_RESP_SIGNATURE:
+                handle_signature_response(c, result);
+                break;
+            case LSP_RESP_CODE_ACTIONS:
+                handle_code_actions_response(c, result);
+                break;
+            case LSP_RESP_SYMBOLS:
+                c->symbol_count = 0;
+                add_symbols(c, result, 0);
+                c->symbols_ready = true;
                 break;
             case LSP_RESP_COMPLETION:
                 handle_completion_response(c, result);

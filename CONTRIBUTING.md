@@ -20,9 +20,9 @@ IPC consumer, and cover malformed or out-of-order input.
 
 ## Product and security notes
 
-`Readme.md` describes future product goals as well as implemented behavior.
-Update `README.md` whenever a feature moves between implemented, experimental,
-and planned status.
+`README.md` is the source of truth for what is implemented. Update it whenever
+a feature moves between implemented, experimental, and planned status, and keep
+its key table in sync with `core/main.c`.
 
 Guild networking and native plugins cross trust boundaries. Do not describe
 in-process native plugins as sandboxed, and do not treat LAN discovery as peer

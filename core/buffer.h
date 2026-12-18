@@ -49,6 +49,8 @@ size_t  buffer_offset_to_line(Buffer *b, size_t offset);
 size_t  buffer_read_range(Buffer *b, size_t offset, char *out, size_t len);
 size_t  buffer_line_count(Buffer *b);
 int     buffer_save      (Buffer *b, const char *path);
+/* Atomic save; crlf writes every '\n' as "\r\n". */
+int     buffer_save_ex   (Buffer *b, const char *path, bool crlf);
 size_t  buffer_total_len (Buffer *b);  /* total byte length, no allocation */
 
 #endif

@@ -125,6 +125,8 @@ pub async fn run_discovery(
                             addr: peer_addr,
                             last_seen: SystemTime::now(),
                             current_file: String::new(),
+                            online: false,
+                            last_heard: SystemTime::UNIX_EPOCH,
                         };
 
                         {
@@ -139,9 +141,14 @@ pub async fn run_discovery(
                         let handle = fullname.split('.').next().unwrap_or("").to_string();
 
                         if !handle.is_empty() {
+                            // A peer we are hearing from stays: mDNS can drop a
+                            // service while the peer is reachable. Heartbeat
+                            // expiry decides when it is offline.
                             let mut gs = guild_state.lock().await;
-                            gs.remove_peer(&handle);
-                            eprintln!("forge-net: peer offline: {}", handle);
+                            if !gs.find_peer(&handle).is_some_and(|p| p.online) {
+                                gs.remove_peer(&handle);
+                                eprintln!("forge-net: peer gone from mDNS: {}", handle);
+                            }
                         }
                     }
                     ServiceEvent::SearchStarted(_) => {

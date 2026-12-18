@@ -4,6 +4,7 @@
 #include "render.h"
 #include "utf8.h"
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -210,11 +211,18 @@ static bool json_escape(const char *src, char *dst, size_t cap, size_t *used) {
     return true;
 }
 
+static bool worker_write_line(PluginWorker *worker, const char *line, size_t len);
+
+static unsigned long g_input_seq;
+void plugin_note_input(void) { g_input_seq++; }
+unsigned long plugin_input_seq(void) { return g_input_seq; }
+
 static bool worker_send_event(PluginWorker *worker, const char *event,
                               const char *filepath, int key) {
     char line[PLUGIN_WORKER_MAX_LINE];
-    int head = snprintf(line, sizeof(line), "{\"protocol\":2,\"event\":\"%s\",\"key\":%d,\"file\":\"",
-                        event, key);
+    int head = snprintf(line, sizeof(line),
+                        "{\"protocol\":%d,\"event\":\"%s\",\"key\":%d,\"seq\":%lu,\"file\":\"",
+                        PLUGIN_PROTOCOL, event, key, g_input_seq);
     if (head < 0 || (size_t)head >= sizeof(line)) return false;
     size_t escaped = 0;
     if (!json_escape(filepath, line + head, sizeof(line) - (size_t)head, &escaped))
@@ -222,31 +230,57 @@ static bool worker_send_event(PluginWorker *worker, const char *event,
     size_t len = (size_t)head + escaped;
     if (len + 3 >= sizeof(line)) return false;
     line[len++] = '"'; line[len++] = '}'; line[len++] = '\n';
-    ssize_t written = write(worker->input_fd, line, len);
-    if (written == (ssize_t)len) return true;
     /* Pipes are nonblocking: a full pipe drops the event instead of stalling
        the editor. A partial line would desynchronize the stream, so stop worker. */
-    if (written >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-        worker_close(worker, true);
-    return false;
+    return worker_write_line(worker, line, len);
 }
+
+/* Position just after `"field":` (whitespace skipped), or NULL. */
+static const char *json_field_value(const char *json, const char *field) {
+    char key[64];
+    if (snprintf(key, sizeof(key), "\"%s\"", field) >= (int)sizeof(key)) return NULL;
+    const char *p = strstr(json, key);
+    if (!p) return NULL;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p++ != ':') return NULL;
+    while (*p == ' ' || *p == '\t') p++;
+    return p;
+}
+
+static const char *json_decode_string(const char *p, char *out, size_t out_cap);
 
 static bool json_get_string(const char *json, const char *field,
                             char *out, size_t out_cap) {
-    char key[64];
-    if (snprintf(key, sizeof(key), "\"%s\"", field) >= (int)sizeof(key)) return false;
-    const char *p = strstr(json, key);
+    const char *p = json_field_value(json, field);
+    return p && json_decode_string(p, out, out_cap) != NULL;
+}
+
+static bool json_get_int(const char *json, const char *field, long *out) {
+    const char *p = json_field_value(json, field);
     if (!p) return false;
-    p += strlen(key);
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p++ != ':') return false;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p++ != '"') return false;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(p, &end, 10);
+    if (errno || end == p) return false;
+    *out = v;
+    return true;
+}
+
+static bool json_get_bool(const char *json, const char *field) {
+    const char *p = json_field_value(json, field);
+    return p && strncmp(p, "true", 4) == 0;
+}
+
+/* Decode the JSON string starting at p (which must point at '"').
+   Returns the position after the closing quote, or NULL. */
+static const char *json_decode_string(const char *p, char *out, size_t out_cap) {
+    if (*p++ != '"') return NULL;
     size_t n = 0;
     while (*p && *p != '"') {
         unsigned char c = (unsigned char)*p++;
         if (c == '\\') {
-            if (!*p) return false;
+            if (!*p) return NULL;
             c = (unsigned char)*p++;
             if (c == 'n') c = '\n';
             else if (c == 'r') c = '\r';
@@ -256,80 +290,221 @@ static bool json_get_string(const char *json, const char *field,
             else if (c == 'u') {
                 uint32_t cp = 0;
                 for (int i = 0; i < 4; i++) {
-                    if (!*p) return false;
+                    if (!*p) return NULL;
                     unsigned char h = (unsigned char)*p++;
                     int v = h >= '0' && h <= '9' ? h - '0' :
                             h >= 'a' && h <= 'f' ? h - 'a' + 10 :
                             h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
-                    if (v < 0) return false;
+                    if (v < 0) return NULL;
                     cp = (cp << 4) | (uint32_t)v;
                 }
                 if (cp >= 0xd800 && cp <= 0xdbff) {
-                    if (!p[0] || !p[1] || p[0] != '\\' || p[1] != 'u') return false;
+                    if (!p[0] || !p[1] || p[0] != '\\' || p[1] != 'u') return NULL;
                     p += 2;
                     uint32_t low = 0;
                     for (int i = 0; i < 4; i++) {
-                        if (!*p) return false;
+                        if (!*p) return NULL;
                         unsigned char h = (unsigned char)*p++;
                         int v = h >= '0' && h <= '9' ? h - '0' :
                                 h >= 'a' && h <= 'f' ? h - 'a' + 10 :
                                 h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
-                        if (v < 0) return false;
+                        if (v < 0) return NULL;
                         low = (low << 4) | (uint32_t)v;
                     }
-                    if (low < 0xdc00 || low > 0xdfff) return false;
+                    if (low < 0xdc00 || low > 0xdfff) return NULL;
                     cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
                 } else if (cp >= 0xdc00 && cp <= 0xdfff) {
-                    return false;
+                    return NULL;
                 }
-                if (cp == 0) return false;
+                if (cp == 0) return NULL;
                 char encoded[4];
                 size_t encoded_len = utf8_encode(cp, encoded);
-                if (n + encoded_len >= out_cap) return false;
+                if (n + encoded_len >= out_cap) return NULL;
                 memcpy(out + n, encoded, encoded_len);
                 n += encoded_len;
                 continue;
-            } else if (c != '"' && c != '\\' && c != '/') return false;
+            } else if (c != '"' && c != '\\' && c != '/') return NULL;
         }
-        if (c == 0) return false;
-        if (n + 1 >= out_cap) return false;
+        if (c == 0) return NULL;
+        if (n + 1 >= out_cap) return NULL;
         out[n++] = (char)c;
     }
-    if (*p != '"') return false;
+    if (*p != '"') return NULL;
     out[n] = '\0';
+    return p + 1;
+}
+
+/* Terminal-safe text: control characters (including ESC) become spaces. */
+static void strip_controls(char *s) {
+    for (unsigned char *p = (unsigned char *)s; *p; p++)
+        if (*p < 0x20 || *p == 0x7f) *p = ' ';
+}
+
+static bool valid_utf8(const char *text, size_t len) {
+    for (size_t i = 0; i < len;) {
+        uint32_t cp;
+        size_t n = utf8_decode(text + i, len - i, &cp);
+        if (!n || (cp == 0xfffd && n == 1)) return false;
+        i += n;
+    }
     return true;
 }
 
-static bool worker_handle_line(const char *line) {
+/* Write one JSON line to a worker; see worker_send_event about failures. */
+static bool worker_write_line(PluginWorker *worker, const char *line, size_t len) {
+    ssize_t written = write(worker->input_fd, line, len);
+    if (written == (ssize_t)len) return true;
+    if (written >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+        worker_close(worker, true);
+    return false;
+}
+
+#define WORKER_READ_MAX 3072   /* raw bytes in one response value */
+
+static void worker_answer_request(PluginWorker *worker, long id, const char *what) {
+    char value[WORKER_READ_MAX + 1] = "";
+    bool truncated = false, ok = false;
+    const char *error = NULL;
+    if (!g_editor_ctx || !g_editor_ctx->read_value)
+        error = "unsupported";
+    else if (!g_editor_ctx->allow_worker_read)
+        error = "permission denied ([plugins] allow_read = false)";
+    else if (!(ok = g_editor_ctx->read_value(what, value, sizeof(value), &truncated)))
+        error = "unknown value";
+    char line[PLUGIN_WORKER_MAX_LINE * 6];
+    char what_safe[40];
+    snprintf(what_safe, sizeof(what_safe), "%s", what);
+    for (char *p = what_safe; *p; p++)
+        if (!(isalnum((unsigned char)*p) || *p == '_')) *p = '_';
+    int n = snprintf(line, sizeof(line),
+                     "{\"protocol\":%d,\"event\":\"response\",\"id\":%ld,\"what\":\"%s\",\"ok\":%s,",
+                     PLUGIN_PROTOCOL, id, what_safe, ok ? "true" : "false");
+    if (n < 0 || (size_t)n >= sizeof(line)) return;
+    size_t len = (size_t)n, used = 0;
+    if (ok) {
+        len += (size_t)snprintf(line + len, sizeof(line) - len, "\"truncated\":%s,\"value\":\"",
+                                truncated ? "true" : "false");
+        if (!json_escape(value, line + len, sizeof(line) - len - 4, &used)) return;
+        len += used;
+        line[len++] = '"';
+    } else {
+        len += (size_t)snprintf(line + len, sizeof(line) - len, "\"error\":\"%s\"", error);
+    }
+    line[len++] = '}';
+    line[len++] = '\n';
+    (void)worker_write_line(worker, line, len);
+}
+
+/* Parse "lines":["a","b",...] into rows; returns the count or -1. */
+static int json_get_lines(const char *json, const char *field,
+                          char (*rows)[PLUGIN_WIDGET_LINE], int max) {
+    const char *p = json_field_value(json, field);
+    if (!p || *p++ != '[') return -1;
+    int n = 0;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == ']') return n;
+        if (*p != '"') return -1;
+        char tmp[1024];
+        const char *next = json_decode_string(p, tmp, sizeof(tmp));
+        if (!next) return -1;
+        if (n < max) {
+            snprintf(rows[n], PLUGIN_WIDGET_LINE, "%s", tmp);
+            strip_controls(rows[n]);
+            n++;
+        }
+        p = next;
+    }
+}
+
+static bool worker_handle_line(PluginWorker *worker, const char *line) {
     if (line[0] != '{') return false;
-    const char *protocol = strstr(line, "\"protocol\"");
-    if (!protocol) return false;
-    protocol = strchr(protocol, ':');
-    if (!protocol || strtol(protocol + 1, NULL, 10) != 2) return false;
+    long protocol = 0;
+    if (!json_get_int(line, "protocol", &protocol) || protocol < 2 || protocol > PLUGIN_PROTOCOL)
+        return false;
     char action[32], message[257];
     if (!json_get_string(line, "action", action, sizeof(action))) return false;
     if (strcmp(action, "notify") == 0) {
         if (!json_get_string(line, "message", message, sizeof(message))) return false;
-        for (char *p = message; *p; p++)
-            if ((unsigned char)*p < 0x20 || (unsigned char)*p == 0x7f) *p = ' ';
+        strip_controls(message);
         if (g_editor_ctx && g_editor_ctx->render) {
             render_set_status(g_editor_ctx->render, "%s", message);
             g_editor_ctx->render->full_redraw = true;
         }
         return true;
     }
-    if (strcmp(action, "insert") == 0) {
+    /* Edits tied to an event are dropped once newer input has arrived. */
+    long seq = 0;
+    bool stale = json_get_int(line, "seq", &seq) && (unsigned long)seq != g_input_seq;
+    if (strcmp(action, "insert") == 0 || strcmp(action, "replace_selection") == 0) {
         char text[1025];
         if (!json_get_string(line, "text", text, sizeof(text))) return false;
         size_t len = strlen(text);
-        for (size_t i = 0; i < len;) {
-            uint32_t cp;
-            size_t n = utf8_decode(text + i, len - i, &cp);
-            if (!n || (cp == 0xfffd && n == 1)) return false;
-            i += n;
-        }
-        if (len && g_editor_ctx && g_editor_ctx->worker_insert)
+        if (!valid_utf8(text, len)) return false;
+        if (!g_editor_ctx || stale) return true;
+        if (action[0] == 'r') {
+            if (protocol < 3) return false;
+            if (g_editor_ctx->replace_selection) g_editor_ctx->replace_selection(text, len);
+        } else if (len && g_editor_ctx->edit_insert) {
+            g_editor_ctx->edit_insert(text, len, json_get_bool(line, "keep_cursor"));
+        } else if (len && g_editor_ctx->worker_insert) {
             g_editor_ctx->worker_insert(text, len);
+        }
+        return true;
+    }
+    if (protocol < 3) return false;
+    if (strcmp(action, "delete") == 0) {
+        long before = 0, after = 0;
+        (void)json_get_int(line, "before", &before);
+        (void)json_get_int(line, "after", &after);
+        if (before < 0 || before > 64 || after < 0 || after > 64) return false;
+        if (!stale && (before || after) && g_editor_ctx && g_editor_ctx->edit_delete_around)
+            g_editor_ctx->edit_delete_around((int)before, (int)after);
+        return true;
+    }
+    if (strcmp(action, "set_status") == 0) {
+        if (!json_get_string(line, "text", message, sizeof(message))) return false;
+        strip_controls(message);
+        if (g_editor_ctx && g_editor_ctx->set_status_field)
+            g_editor_ctx->set_status_field(worker->name, message);
+        return true;
+    }
+    if (strcmp(action, "open_file") == 0) {
+        char path[1024], err[160] = "";
+        if (!json_get_string(line, "path", path, sizeof(path))) return false;
+        if (g_editor_ctx && g_editor_ctx->open_file &&
+            !g_editor_ctx->open_file(path, err, sizeof(err)) && g_editor_ctx->render) {
+            strip_controls(err);
+            render_set_status(g_editor_ctx->render, "%s: %s", worker->name, err);
+        }
+        return true;
+    }
+    if (strcmp(action, "goto") == 0) {
+        long ln = 0, col = 1;
+        if (!json_get_int(line, "line", &ln)) return false;
+        (void)json_get_int(line, "col", &col);
+        if (ln < 1 || ln > INT_MAX || col < 1 || col > INT_MAX) return false;
+        if (!stale && g_editor_ctx && g_editor_ctx->goto_pos)
+            g_editor_ctx->goto_pos((int)ln, (int)col);
+        return true;
+    }
+    if (strcmp(action, "render_widget") == 0) {
+        static char rows[PLUGIN_WIDGET_MAX_LINES][PLUGIN_WIDGET_LINE];
+        char title[PLUGIN_WIDGET_LINE] = "";
+        if (json_get_string(line, "title", title, sizeof(title))) strip_controls(title);
+        int n = json_get_lines(line, "lines", rows, PLUGIN_WIDGET_MAX_LINES);
+        if (n < 0) return false;
+        if (g_editor_ctx && g_editor_ctx->render_widget)
+            g_editor_ctx->render_widget(worker->name, title[0] ? title : worker->name,
+                                        (const char (*)[PLUGIN_WIDGET_LINE])rows, n);
+        return true;
+    }
+    if (strcmp(action, "request") == 0) {
+        long id = 0;
+        char what[32];
+        if (!json_get_int(line, "id", &id) || !json_get_string(line, "what", what, sizeof(what)))
+            return false;
+        worker_answer_request(worker, id, what);
         return true;
     }
     return false;
@@ -352,7 +527,7 @@ static void worker_read_available(PluginWorker *worker) {
             char c = incoming[i];
             if (c == '\n') {
                 worker->read_buffer[worker->read_len] = '\0';
-                if (worker->read_len && !worker_handle_line(worker->read_buffer)) {
+                if (worker->read_len && !worker_handle_line(worker, worker->read_buffer)) {
                     fprintf(stderr, "forge: invalid worker response from %s\n", worker->name);
                     worker_close(worker, true);
                     return;
@@ -386,12 +561,11 @@ void plugin_set_editor_context(EditorContext *ctx) {
    so they don't block the editor.
    ══════════════════════════════════════════════════════════════ */
 
-void plugin_run_hook(const char *command, const char *filepath) {
-    if (!command || command[0] == '\0') return;
-
-    /* Expand $FILE as one safely quoted shell argument. In config, write
-       `formatter $FILE` without adding quotes around the placeholder. */
-    char expanded[4096];
+/* Expand $FILE as one safely quoted shell argument. In config, write
+   `formatter $FILE` without adding quotes around the placeholder.
+   Returns false if the result does not fit. */
+static bool expand_file_token(const char *command, const char *filepath,
+                              char *expanded, size_t cap) {
     size_t elen = 0, clen = strlen(command);
     for (size_t i = 0; i < clen; i++) {
         bool file_token = command[i] == '$' && i + 5 <= clen &&
@@ -399,29 +573,36 @@ void plugin_run_hook(const char *command, const char *filepath) {
                           (i + 5 == clen || !(isalnum((unsigned char)command[i + 5]) ||
                                                command[i + 5] == '_'));
         if (!file_token) {
-            if (elen + 1 >= sizeof(expanded)) return;
+            if (elen + 1 >= cap) return false;
             expanded[elen++] = command[i];
             continue;
         }
 
         const char *value = filepath ? filepath : "";
-        if (elen + 2 >= sizeof(expanded)) return;
+        if (elen + 2 >= cap) return false;
         expanded[elen++] = '\'';
         for (const char *p = value; *p; p++) {
             if (*p == '\'') {
-                if (elen + 4 >= sizeof(expanded)) return;
+                if (elen + 4 >= cap) return false;
                 memcpy(expanded + elen, "'\\''", 4);
                 elen += 4;
             } else {
-                if (elen + 1 >= sizeof(expanded)) return;
+                if (elen + 1 >= cap) return false;
                 expanded[elen++] = *p;
             }
         }
-        if (elen + 1 >= sizeof(expanded)) return;
+        if (elen + 1 >= cap) return false;
         expanded[elen++] = '\'';
         i += 4;
     }
     expanded[elen] = '\0';
+    return true;
+}
+
+void plugin_run_hook(const char *command, const char *filepath) {
+    if (!command || command[0] == '\0') return;
+    char expanded[4096];
+    if (!expand_file_token(command, filepath, expanded, sizeof(expanded))) return;
 
     /* Fork and exec in background */
     pid_t pid = fork();
@@ -777,6 +958,10 @@ void forge_insert(const char *text) {
     if (!text || !g_editor_ctx || !g_editor_ctx->buf) return;
     int len = (int)strlen(text);
     if (len == 0) return;
+    if (g_editor_ctx->edit_insert) {     /* undo + collaboration aware */
+        g_editor_ctx->edit_insert(text, (size_t)len, false);
+        return;
+    }
 
     size_t pos = buffer_get_offset(g_editor_ctx->buf,
                                    *g_editor_ctx->cx,
@@ -787,6 +972,10 @@ void forge_insert(const char *text) {
 
 void forge_delete(int n) {
     if (n <= 0 || !g_editor_ctx || !g_editor_ctx->buf) return;
+    if (g_editor_ctx->edit_delete_before) {
+        g_editor_ctx->edit_delete_before(n);
+        return;
+    }
 
     size_t pos = buffer_get_offset(g_editor_ctx->buf,
                                    *g_editor_ctx->cx,
@@ -808,6 +997,45 @@ void forge_cursor_move(int col_delta, int row_delta) {
         *g_editor_ctx->cy += row_delta;
         if (*g_editor_ctx->cy < 0) *g_editor_ctx->cy = 0;
     }
+}
+
+void forge_replace_selection(const char *text) {
+    if (text && g_editor_ctx && g_editor_ctx->replace_selection)
+        g_editor_ctx->replace_selection(text, strlen(text));
+}
+
+void forge_set_status(const char *text) {
+    if (!g_editor_ctx || !g_editor_ctx->set_status_field) return;
+    char clean[257];
+    snprintf(clean, sizeof(clean), "%s", text ? text : "");
+    strip_controls(clean);
+    g_editor_ctx->set_status_field("native", clean);
+}
+
+bool forge_open_file(const char *path) {
+    char err[160];
+    return path && g_editor_ctx && g_editor_ctx->open_file &&
+           g_editor_ctx->open_file(path, err, sizeof(err));
+}
+
+void forge_goto(int line, int col) {
+    if (g_editor_ctx && g_editor_ctx->goto_pos && line >= 1 && col >= 1)
+        g_editor_ctx->goto_pos(line, col);
+}
+
+void forge_render_widget(const char *title, const char *const *lines, int count) {
+    if (!g_editor_ctx || !g_editor_ctx->render_widget) return;
+    static char rows[PLUGIN_WIDGET_MAX_LINES][PLUGIN_WIDGET_LINE];
+    int n = 0;
+    for (int i = 0; lines && i < count && n < PLUGIN_WIDGET_MAX_LINES; i++) {
+        snprintf(rows[n], PLUGIN_WIDGET_LINE, "%s", lines[i] ? lines[i] : "");
+        strip_controls(rows[n]);
+        n++;
+    }
+    char t[PLUGIN_WIDGET_LINE];
+    snprintf(t, sizeof(t), "%s", title ? title : "plugin");
+    strip_controls(t);
+    g_editor_ctx->render_widget("native", t, (const char (*)[PLUGIN_WIDGET_LINE])rows, n);
 }
 
 void forge_run(const char *cmd) {
@@ -946,4 +1174,68 @@ void forge_widget_write(ForgeWidget *w, int row, int col,
     if (blen > 0) {
         (void)write(STDOUT_FILENO, buf, blen);
     }
+}
+
+int plugin_run_command_sync(const char *command, const char *filepath,
+                            int timeout_ms, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!command || !command[0]) return -1;
+    char expanded[4096];
+    if (!expand_file_token(command, filepath, expanded, sizeof(expanded))) return -1;
+    int errpipe[2];
+    if (pipe(errpipe) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(errpipe[0]);
+        close(errpipe[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+        }
+        dup2(errpipe[1], STDERR_FILENO);
+        close(errpipe[0]);
+        execl("/bin/sh", "sh", "-c", expanded, (char *)NULL);
+        _exit(127);
+    }
+    close(errpipe[1]);
+    fcntl(errpipe[0], F_SETFL, O_NONBLOCK);
+    size_t got = 0;
+    int status = 0;
+    int waited = 0;
+    for (;;) {
+        char tmp[256];
+        ssize_t n;
+        while ((n = read(errpipe[0], tmp, sizeof(tmp))) > 0) {
+            for (ssize_t k = 0; k < n && err && got + 1 < err_cap; k++)
+                err[got++] = tmp[k] == '\n' ? ' ' : tmp[k];
+        }
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (r < 0) { status = -1; break; }
+        if (waited >= timeout_ms) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            close(errpipe[0]);
+            if (err && err_cap) snprintf(err, err_cap, "timed out after %d ms", timeout_ms);
+            return -2;
+        }
+        usleep(10000);
+        waited += 10;
+    }
+    ssize_t n;
+    char tmp[256];
+    while ((n = read(errpipe[0], tmp, sizeof(tmp))) > 0) {
+        for (ssize_t k = 0; k < n && err && got + 1 < err_cap; k++)
+            err[got++] = tmp[k] == '\n' ? ' ' : tmp[k];
+    }
+    close(errpipe[0]);
+    if (err && err_cap) err[got < err_cap ? got : err_cap - 1] = '\0';
+    if (status == -1) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }

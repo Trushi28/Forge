@@ -397,7 +397,8 @@ static void test_config_bottombar_visibility_is_independent(void) {
     CHECK(!cfg.modal_editing, "modal editing should stay opt-in");
     CHECK(cfg.git_timeline, "git timeline defaults should be enabled");
     CHECK(config_load(&cfg, path) == 0, "layout config should load");
-    CHECK(!cfg.bottombar_visible, "bottom bar visibility should be configurable");
+    int bottom = layout_slot_index(cfg.slots, cfg.slot_count, "bottom");
+    CHECK(bottom >= 0 && !cfg.slots[bottom].visible, "bottom bar visibility should be configurable");
     ASSERT_EQ_INT(cfg.split_ratio, 62);
     CHECK(cfg.git_timeline, "bottom bar visibility must not overwrite git settings");
     remove(path);
@@ -406,6 +407,32 @@ static void test_config_bottombar_visibility_is_independent(void) {
     config_default(&cfg);
     CHECK(config_load(&cfg, path) == 0, "split ratio config should load");
     ASSERT_EQ_INT(cfg.split_ratio, 75);
+    remove(path);
+
+    /* Legacy slot names and widget ids still work, and a legacy widget
+       list adds to the slot instead of dropping the search panels. */
+    write_temp_file(path, "[ui.slots.bottombar]\nwidgets = [\"git_timeline\"]\n"
+                          "[ui.slots.right_panel]\nwidth = 40\nwidgets = [\"guild_panel\"]\n"
+                          "[ui.slots.files]\nside = \"right\"\nwidgets = [\"explorer\"]\n");
+    config_default(&cfg);
+    CHECK(config_load(&cfg, path) == 0, "legacy slots load");
+    bottom = layout_slot_index(cfg.slots, cfg.slot_count, "bottom");
+    int right = layout_slot_index(cfg.slots, cfg.slot_count, "right");
+    int files = layout_slot_index(cfg.slots, cfg.slot_count, "files");
+    CHECK(bottom >= 0 && right >= 0 && files >= 0, "slots exist");
+    ASSERT_EQ_INT(layout_slot_of(cfg.slots, cfg.slot_count, "timeline"), bottom);
+    ASSERT_EQ_INT(layout_slot_of(cfg.slots, cfg.slot_count, "results"), bottom);
+    ASSERT_EQ_INT(layout_slot_of(cfg.slots, cfg.slot_count, "guild"), right);
+    ASSERT_EQ_INT(cfg.slots[right].size, 40);
+    ASSERT_EQ_INT(layout_slot_of(cfg.slots, cfg.slot_count, "explorer"), files); /* moved */
+    CHECK(cfg.slots[files].side == DOCK_RIGHT, "custom slot side");
+    remove(path);
+
+    write_temp_file(path, "[ui]\nlayout = \"minimal\"\n");
+    config_default(&cfg);
+    CHECK(config_load(&cfg, path) == 0, "preset loads");
+    ASSERT_EQ_INT(cfg.slot_count, 1);
+    ASSERT_EQ_INT(layout_slot_of(cfg.slots, cfg.slot_count, "tabs"), -1);
     remove(path);
 
     write_temp_file(path, "[editor]\nmodal = true\n");
@@ -725,6 +752,8 @@ static void test_forgescript_on_save(void) {
 
     remove(path);
     fs_vm_free(&vm);
+    plugin_set_editor_context(NULL);
+    render_free(&r);
 }
 
 static void test_forgescript_on_keypress(void) {
@@ -753,6 +782,8 @@ static void test_forgescript_on_keypress(void) {
 
     remove(path);
     fs_vm_free(&vm);
+    plugin_set_editor_context(NULL);
+    render_free(&r);
 }
 
 static char wrapped_selection[256];
@@ -831,16 +862,21 @@ static void test_forgescript_two_scripts(void) {
     remove(path1);
     remove(path2);
     fs_vm_free(&vm);
+    plugin_set_editor_context(NULL);
+    render_free(&r);
 }
 
 /* ═══════════════════════════════════════════════════════════════
    Main — run all tests
    ═══════════════════════════════════════════════════════════════ */
 
+#include "test_features.c"
+
 int main(void) {
     /* Buffer uses session_arena for PieceNode allocation */
     extern Arena *session_arena;
     session_arena = arena_new(1024 * 1024 * 4);
+    setvbuf(stdout, NULL, _IONBF, 0); /* keep output if a sanitizer aborts */
 
     printf("\n" ANSI_BOLD "═══ Forge C Core Test Suite ═══" ANSI_RESET "\n\n");
 
@@ -894,6 +930,8 @@ int main(void) {
     RUN_TEST(test_forgescript_syntax_error);
     RUN_TEST(test_forgescript_nonexistent_file);
     RUN_TEST(test_forgescript_two_scripts);
+
+    run_feature_tests();
 
     /* Summary */
     printf("\n" ANSI_BOLD "════════════════════════════════════" ANSI_RESET "\n");

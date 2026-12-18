@@ -85,6 +85,17 @@ const char *forge_get_filepath(void);
 /* Move the cursor by a relative offset (e.g., -1 to move left one char) */
 void forge_cursor_move(int col_delta, int row_delta);
 
+/* Added with worker protocol 3; the same actions workers can send. */
+void forge_replace_selection(const char *text);
+/* A persistent status bar segment owned by this plugin ("" clears it). */
+void forge_set_status(const char *text);
+/* Open a file in a tab; only paths inside the project are allowed. */
+bool forge_open_file(const char *path);
+/* Move the cursor (1-based line and byte column). */
+void forge_goto(int line, int col);
+/* Fill this plugin's dock panel ("plugin" widget) with up to 40 lines. */
+void forge_render_widget(const char *title, const char *const *lines, int count);
+
 /* ── Buffer query ──────────────────────────────────────────── */
 
 /* Get the total number of lines in the buffer */

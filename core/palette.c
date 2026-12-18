@@ -48,6 +48,14 @@ void palette_show(PaletteState *ps) {
         ps->filtered[i] = i;
 }
 
+/* In ':' mode, digits are a line number; anything else is a ':command'. */
+static bool input_is_line_number(const char *s) {
+    if (!*s) return false;
+    for (; *s; s++)
+        if (*s < '0' || *s > '9') return false;
+    return true;
+}
+
 void palette_hide(PaletteState *ps) {
     ps->visible = false;
 }
@@ -163,11 +171,73 @@ static void filter_files(PaletteState *ps) {
         ps->selected = ps->filtered_count > 0 ? ps->filtered_count - 1 : 0;
 }
 
+static void filter_pick(PaletteState *ps) {
+    const char *query = ps->input;
+    int n = 0;
+    if (query[0] == '\0') {          /* no query: the editor's order */
+        for (int i = 0; i < ps->pick_count && n < PALETTE_MAX_FILES; i++)
+            ps->filtered[n++] = i;
+    } else {
+        typedef struct { int idx; int score; } SI;
+        static SI scored[PALETTE_MAX_PICK];
+        for (int i = 0; i < ps->pick_count; i++) {
+            const char *label = ps->pick_items[i].label;
+            while (*label == ' ') label++;   /* indentation is not part of the name */
+            int s = fuzzy_score(query, label);
+            if (s >= 0) { scored[n].idx = i; scored[n].score = s; n++; }
+        }
+        for (int i = 1; i < n; i++) {
+            SI tmp = scored[i];
+            int j = i - 1;
+            while (j >= 0 && scored[j].score < tmp.score) { scored[j + 1] = scored[j]; j--; }
+            scored[j + 1] = tmp;
+        }
+        for (int i = 0; i < n; i++) ps->filtered[i] = scored[i].idx;
+    }
+    ps->filtered_count = n;
+    if (ps->selected >= ps->filtered_count)
+        ps->selected = ps->filtered_count > 0 ? ps->filtered_count - 1 : 0;
+}
+
 static void update_filter(PaletteState *ps) {
     if (ps->mode == PALETTE_COMMANDS)
         filter_commands(ps);
     else if (ps->mode == PALETTE_FILES)
         filter_files(ps);
+    else if (ps->mode == PALETTE_PICK)
+        filter_pick(ps);
+}
+
+void palette_open_pick(PaletteState *ps, const char *title, const char *empty,
+                       PalettePickFn fn, void *ctx) {
+    ps->visible = true;
+    ps->mode = PALETTE_PICK;
+    ps->input_len = 0;
+    ps->input[0] = '\0';
+    ps->cursor = 0;
+    ps->selected = 0;
+    ps->accepted = false;
+    ps->scroll_offset = 0;
+    ps->pick_count = 0;
+    ps->filtered_count = 0;
+    ps->pick_fn = fn;
+    ps->pick_ctx = ctx;
+    ps->pick_loading = true;
+    ps->wants_symbols = false;
+    snprintf(ps->pick_title, sizeof(ps->pick_title), "%s", title ? title : "Pick");
+    snprintf(ps->pick_empty, sizeof(ps->pick_empty), "%s", empty ? empty : "Nothing to pick");
+}
+
+void palette_pick_add(PaletteState *ps, const char *label, const char *detail) {
+    if (ps->pick_count >= PALETTE_MAX_PICK) return;
+    PalettePickItem *it = &ps->pick_items[ps->pick_count++];
+    snprintf(it->label, sizeof(it->label), "%s", label ? label : "");
+    snprintf(it->detail, sizeof(it->detail), "%s", detail ? detail : "");
+}
+
+void palette_pick_done(PaletteState *ps) {
+    ps->pick_loading = false;
+    filter_pick(ps);
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -197,7 +267,15 @@ bool palette_handle_key(PaletteState *ps, int key) {
         ps->accepted = true;
 
         if (ps->mode == PALETTE_GOTO_LINE) {
-            ps->goto_line = atoi(ps->input);
+            if (input_is_line_number(ps->input) || !ps->input[0]) {
+                ps->goto_line = atoi(ps->input);
+            } else if (ps->input_len + 1 < PALETTE_MAX_INPUT) {
+                /* hand back ":<command>" for the editor to run */
+                memmove(ps->input + 1, ps->input, (size_t)ps->input_len + 1);
+                ps->input[0] = ':';
+                ps->input_len++;
+                ps->goto_line = 0;
+            }
             palette_hide(ps);
         } else if (ps->mode == PALETTE_FILES) {
             if (ps->filtered_count > 0 && ps->selected < ps->filtered_count) {
@@ -206,6 +284,17 @@ bool palette_handle_key(PaletteState *ps, int key) {
                         sizeof(ps->result_path) - 1);
             }
             palette_hide(ps);
+        } else if (ps->mode == PALETTE_PICK) {
+            ps->accepted = false;      /* the callback is the result */
+            if (ps->filtered_count > 0 && ps->selected < ps->filtered_count) {
+                int idx = ps->filtered[ps->selected];
+                PalettePickFn fn = ps->pick_fn;
+                void *ctx = ps->pick_ctx;
+                palette_hide(ps);
+                if (fn) fn(idx, ctx);
+            } else if (!ps->pick_loading) {
+                palette_hide(ps);
+            }
         } else if (ps->mode == PALETTE_COMMANDS) {
             if (ps->filtered_count > 0 && ps->selected < ps->filtered_count) {
                 int idx = ps->filtered[ps->selected];
@@ -226,8 +315,9 @@ bool palette_handle_key(PaletteState *ps, int key) {
             ps->input[--ps->input_len] = '\0';
             ps->cursor = ps->input_len;
 
-            /* Check mode transition */
-            if (ps->input_len == 0 && ps->mode != PALETTE_COMMANDS) {
+            /* Check mode transition (pick lists stay open) */
+            if (ps->input_len == 0 && ps->mode != PALETTE_COMMANDS &&
+                ps->mode != PALETTE_PICK) {
                 ps->mode = PALETTE_COMMANDS;
             }
             update_filter(ps);
@@ -242,6 +332,12 @@ bool palette_handle_key(PaletteState *ps, int key) {
                 if (key == ':') {
                     ps->mode = PALETTE_GOTO_LINE;
                     return true;  /* Don't add ':' to input */
+                }
+                if (key == '@' && ps->mode == PALETTE_COMMANDS) {
+                    palette_open_pick(ps, "Symbols", "Waiting for the language server\xe2\x80\xa6",
+                                      NULL, NULL);
+                    ps->wants_symbols = true;   /* main.c requests and fills the list */
+                    return true;
                 }
                 if (key == '>') {
                     ps->mode = PALETTE_FILES;
@@ -448,8 +544,15 @@ void palette_render(PaletteState *ps, ForgeTheme *theme,
 
     /* Mode indicator + title */
     const char *title = " Commands ";
+    char pick_title[80];
     if (ps->mode == PALETTE_FILES) title = " Files ";
-    else if (ps->mode == PALETTE_GOTO_LINE) title = " Go to Line ";
+    else if (ps->mode == PALETTE_GOTO_LINE)
+        title = (!ps->input[0] || input_is_line_number(ps->input)) ? " Go to Line \xc2\xb7 or :command "
+                                                                   : " Command ";
+    else if (ps->mode == PALETTE_PICK) {
+        snprintf(pick_title, sizeof(pick_title), " %s ", ps->pick_title);
+        title = pick_title;
+    }
 
     /* Top bar with title */
     BPRINTF("┌");
@@ -486,6 +589,10 @@ void palette_render(PaletteState *ps, ForgeTheme *theme,
                 popup_fg.r, popup_fg.g, popup_fg.b);
     else if (ps->mode == PALETTE_FILES)
         BPRINTF("\x1b[38;2;%u;%u;%um> \x1b[38;2;%u;%u;%um",
+                border_c.r, border_c.g, border_c.b,
+                popup_fg.r, popup_fg.g, popup_fg.b);
+    else if (ps->mode == PALETTE_PICK)
+        BPRINTF("\x1b[38;2;%u;%u;%um@ \x1b[38;2;%u;%u;%um",
                 border_c.r, border_c.g, border_c.b,
                 popup_fg.r, popup_fg.g, popup_fg.b);
     else
@@ -636,6 +743,43 @@ void palette_render(PaletteState *ps, ForgeTheme *theme,
 
             current_row++;
 
+        } else if (ps->mode == PALETTE_PICK) {
+            int idx = ps->filtered[fi];
+            PalettePickItem *it = &ps->pick_items[idx];
+            BPRINTF("\x1b[%d;%dH", current_row, col);
+            BPRINTF("\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um│",
+                    border_c.r, border_c.g, border_c.b,
+                    popup_bg.r, popup_bg.g, popup_bg.b);
+            BPRINTF("\x1b[48;2;%u;%u;%um ", item_bg.r, item_bg.g, item_bg.b);
+            /* label (may contain UTF-8), then the detail dimmed on the right */
+            int dw = disp_width(it->detail);
+            int label_space = content_width - (dw > 0 ? dw + 2 : 0);
+            if (label_space < content_width / 2) { label_space = content_width; dw = 0; }
+            int shown = 0, li = 0;
+            char trunc[160];
+            int tl = 0;
+            while (it->label[li] && tl < (int)sizeof(trunc) - 5) {
+                unsigned char ch = (unsigned char)it->label[li];
+                int clen = ch < 0x80 ? 1 : ch < 0xE0 ? 2 : ch < 0xF0 ? 3 : 4;
+                if (shown + 1 > label_space) break;
+                for (int k = 0; k < clen && it->label[li]; k++) trunc[tl++] = it->label[li++];
+                shown++;
+            }
+            trunc[tl] = '\0';
+            print_highlighted_match(buf, &blen, sizeof(buf), trunc, ps->input,
+                                    sel_bg, item_fg, item_bg, selected, selected);
+            BPRINTF("\x1b[48;2;%u;%u;%um\x1b[38;2;%u;%u;%um\x1b[22m",
+                    item_bg.r, item_bg.g, item_bg.b, item_fg.r, item_fg.g, item_fg.b);
+            for (int j = shown; j < label_space; j++) BPRINTF(" ");
+            if (dw > 0) {
+                BPRINTF("  \x1b[38;2;%u;%u;%um%s", border_c.r, border_c.g, border_c.b, it->detail);
+            }
+            BPRINTF(" ");
+            BPRINTF("\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um│",
+                    border_c.r, border_c.g, border_c.b,
+                    popup_bg.r, popup_bg.g, popup_bg.b);
+            current_row++;
+
         } else if (ps->mode == PALETTE_FILES) {
             int idx = ps->filtered[fi];
             PaletteFile *pf = &ps->files[idx];
@@ -699,6 +843,21 @@ void palette_render(PaletteState *ps, ForgeTheme *theme,
 
             current_row++;
         }
+    }
+
+    /* An empty pick list says why (still loading, or nothing matched). */
+    if (ps->mode == PALETTE_PICK && ps->filtered_count == 0) {
+        const char *msg = ps->pick_count == 0 ? ps->pick_empty : "No matches";
+        int mw = disp_width(msg);
+        int cw = popup_width - 4;
+        BPRINTF("\x1b[%d;%dH", current_row, col);
+        BPRINTF("\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um│ ",
+                border_c.r, border_c.g, border_c.b, popup_bg.r, popup_bg.g, popup_bg.b);
+        if (mw > cw) mw = cw;
+        BPRINTF("%.*s", cw, msg);   /* ASCII-ish messages; clipped by width below */
+        for (int j = mw; j < cw; j++) BPRINTF(" ");
+        BPRINTF(" │");
+        current_row++;
     }
 
     /* ── Bottom border with hint bar inside ─────────────────── */

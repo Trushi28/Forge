@@ -118,6 +118,8 @@ fn make_peer(handle: &str) -> GuildPeer {
         addr: "127.0.0.1:9876".to_string(),
         last_seen: SystemTime::now(),
         current_file: String::new(),
+        online: true,
+        last_heard: SystemTime::now(),
     }
 }
 
@@ -174,11 +176,10 @@ fn test_collab_local_edits_produce_ops() {
     let op = session.local_insert(9, '{');
     assert_eq!(session.text(), "fn main(){");
 
-    // Outgoing ops should be queued
-    let outgoing = session.drain_outgoing();
-    assert_eq!(outgoing.len(), 1);
-    // After drain, should be empty
-    assert!(session.drain_outgoing().is_empty());
+    // Editor edits arrive as byte offsets and become one op per character
+    let ops = session.local_edit("fn main(){".len(), true, "é}");
+    assert_eq!(ops.len(), 2);
+    assert_eq!(session.text(), "fn main(){é}");
 
     // Verify the op can be applied to another doc
     let mut remote = CollabDoc::from_text(2, "fn main()");
@@ -231,10 +232,17 @@ fn test_ipc_incoming_msg_deserialization() {
         _ => panic!("expected CollabStart"),
     }
 
-    // Status
-    let json = r#"{"type":"STATUS"}"#;
+    // Cursor (color optional)
+    let json = r#"{"type":"CURSOR_SEND","session_id":7,"line":3,"col":4}"#;
     let msg: IncomingMsg = serde_json::from_str(json).unwrap();
-    assert!(matches!(msg, IncomingMsg::Status));
+    assert!(matches!(msg, IncomingMsg::CursorSend { session_id: 7, line: 3, col: 4, .. }));
+
+    let json = r#"{"type":"COLLAB_END","session_id":7}"#;
+    let msg: IncomingMsg = serde_json::from_str(json).unwrap();
+    assert!(matches!(msg, IncomingMsg::CollabEnd { session_id: 7 }));
+
+    // STATUS was never sent by the editor and is gone
+    assert!(serde_json::from_str::<IncomingMsg>(r#"{"type":"STATUS"}"#).is_err());
 }
 
 #[test]
@@ -462,13 +470,455 @@ async fn test_ipc_chat_does_not_deadlock_daemon() {
         String::from_utf8(b).unwrap()
     }
 
-    // A chat (with quotes/backslashes) followed by STATUS: before the fix the
-    // broadcast() call deadlocked on guild_state and STATUS was never answered.
+    // The daemon first replays chat history (empty here)
+    let first = recv(&mut client).await;
+    assert!(first.contains("CHAT_HISTORY"), "{first}");
+
+    // A chat (with quotes/backslashes) followed by GUILD_STATUS: the
+    // broadcast() call once deadlocked on guild_state and the status request
+    // was never answered.
     send(&mut client, r#"{"type":"CHAT_SEND","guild":"","text":"say \"hi\" \\ ok"}"#).await;
-    send(&mut client, r#"{"type":"STATUS"}"#).await;
+    send(&mut client, r#"{"type":"GUILD_STATUS"}"#).await;
     let resp = tokio::time::timeout(std::time::Duration::from_secs(3), recv(&mut client))
         .await
         .expect("daemon deadlocked after CHAT_SEND");
-    assert!(resp.contains("STATUS_RESP"), "{resp}");
+    assert!(resp.contains("GUILD_STATUS_RESP"), "{resp}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// End-to-end over the IPC socket: history, errors, session ends
+// ═══════════════════════════════════════════════════════════════
+
+struct Harness {
+    client: tokio::net::UnixStream,
+    guild_state: std::sync::Arc<tokio::sync::Mutex<GuildState>>,
+    collab_mgr: std::sync::Arc<tokio::sync::Mutex<CollabManager>>,
+    runtime: forge_net::peer::PeerRuntime,
+    events: tokio::sync::broadcast::Sender<OutgoingMsg>,
+    dir: std::path::PathBuf,
+}
+
+impl Harness {
+    fn new(tag: &str, gs: GuildState) -> Harness {
+        use forge_net::crypto::{ContactBook, Identity};
+        use forge_net::transfer::FilePool;
+        use std::sync::Arc;
+        use tokio::sync::{broadcast, Mutex};
+        let dir = std::env::temp_dir().join(format!("forge-test-{tag}-{}", std::process::id()));
+        let guild_state = Arc::new(Mutex::new(gs));
+        let file_pool = Arc::new(Mutex::new(FilePool::new()));
+        let collab_mgr = Arc::new(Mutex::new(CollabManager::new()));
+        let (events, _) = broadcast::channel(16);
+        let runtime = forge_net::peer::PeerRuntime {
+            identity: Arc::new(Identity::load_or_create(&dir).unwrap()),
+            contacts: Arc::new(Mutex::new(ContactBook::load(&dir).unwrap())),
+            guild_state: guild_state.clone(),
+            file_pool,
+            collab_mgr: collab_mgr.clone(),
+            events: events.clone(),
+            listen_port: 0,
+            rtc_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        };
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(forge_net::ipc::handle_connection(
+            server,
+            guild_state.clone(),
+            runtime.file_pool.clone(),
+            collab_mgr.clone(),
+            runtime.clone(),
+            events.clone(),
+        ));
+        Harness { client, guild_state, collab_mgr, runtime, events, dir }
+    }
+
+    async fn send(&mut self, json: &str) {
+        use tokio::io::AsyncWriteExt;
+        self.client.write_all(&(json.len() as u32).to_be_bytes()).await.unwrap();
+        self.client.write_all(json.as_bytes()).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> String {
+        use tokio::io::AsyncReadExt;
+        let fut = async {
+            let mut h = [0u8; 4];
+            self.client.read_exact(&mut h).await.unwrap();
+            let mut b = vec![0u8; u32::from_be_bytes(h) as usize];
+            self.client.read_exact(&mut b).await.unwrap();
+            String::from_utf8(b).unwrap()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .expect("no reply from the daemon")
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A peer whose address refuses connections.
+fn unreachable_peer(handle: &str) -> GuildPeer {
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    }; // listener dropped: nothing listens there now
+    GuildPeer { addr, ..make_peer(handle) }
+}
+
+#[tokio::test]
+async fn test_ipc_replays_chat_history_on_connect() {
+    let mut gs = GuildState::new();
+    gs.add_chat_message("ann".into(), "first".into());
+    gs.add_dm("bob".into(), "psst \"quoted\"".into());
+    let mut h = Harness::new("history", gs);
+    let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
+    assert_eq!(v["type"], "CHAT_HISTORY");
+    let m = v["messages"].as_array().unwrap();
+    assert_eq!(m.len(), 2);
+    assert_eq!(m[0]["from"], "ann");
+    assert_eq!(m[1]["text"], "psst \"quoted\"");
+    assert_eq!(m[1]["dm"], true);
+}
+
+#[tokio::test]
+async fn test_ipc_reports_failures_instead_of_dropping_them() {
+    let mut gs = GuildState::new();
+    gs.add_peer(unreachable_peer("bob"));
+    let mut h = Harness::new("errors", gs);
+    h.recv().await; // history
+
+    // grabbing a file nobody shares
+    h.send(r#"{"type":"FILE_GRAB","from":"bob","name":"x.c"}"#).await;
+    let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
+    assert_eq!(v["type"], "ERROR");
+    assert!(v["message"].as_str().unwrap().contains("x.c"));
+
+    // collaborating with an unknown peer
+    h.send(r#"{"type":"COLLAB_START","peer":"ghost","file":"a","text":""}"#).await;
+    let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
+    assert_eq!(v["type"], "COLLAB_ENDED");
+    assert_eq!(v["peer"], "ghost");
+
+    // ... and with one that cannot be reached: the session is not left open
+    h.send(r#"{"type":"COLLAB_START","peer":"bob","file":"a","text":"hi"}"#).await;
+    let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
+    assert_eq!(v["type"], "COLLAB_ENDED", "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("could not reach bob"));
+    assert!(h.collab_mgr.lock().await.open_sessions().is_empty());
+
+    // accepting a request whose sender has gone away
+    let id = h.collab_mgr.lock().await.accept_session(42, "a", &unreachable_peer("bob"), "x");
+    h.send(&format!(r#"{{"type":"COLLAB_ACCEPT","session_id":{id}}}"#)).await;
+    let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
+    assert_eq!(v["type"], "COLLAB_ENDED", "{v}");
+    assert!(h.collab_mgr.lock().await.open_sessions().is_empty());
+
+    // accepting something that was never offered
+    h.send(r#"{"type":"COLLAB_ACCEPT","session_id":999}"#).await;
+    let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
+    assert_eq!(v["type"], "ERROR");
+}
+
+#[tokio::test]
+async fn test_ipc_collab_end_closes_the_session() {
+    let mut gs = GuildState::new();
+    gs.add_peer(unreachable_peer("bob"));
+    let mut h = Harness::new("end", gs);
+    h.recv().await;
+    let id = {
+        let mut cm = h.collab_mgr.lock().await;
+        let id = cm.create_session("a", &unreachable_peer("bob"), "x");
+        cm.get_session(id).unwrap().accept();
+        id
+    };
+    // cursor updates for a live session are accepted silently
+    h.send(&format!(r#"{{"type":"CURSOR_SEND","session_id":{id},"line":0,"col":1,"color":"\u001b[31m"}}"#)).await;
+    h.send(&format!(r#"{{"type":"COLLAB_END","session_id":{id}}}"#)).await;
+    let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
+    assert_eq!(v["type"], "COLLAB_ENDED", "{v}");
+    assert_eq!(v["session_id"], id);
+    assert!(h.collab_mgr.lock().await.open_sessions().is_empty());
+}
+
+#[tokio::test]
+async fn test_silent_peer_goes_offline_and_its_session_ends() {
+    let mut gs = GuildState::new();
+    let mut bob = make_peer("bob");
+    bob.last_heard = SystemTime::now() - std::time::Duration::from_secs(300);
+    gs.add_peer(bob);
+    gs.peers[0].online = true;
+    gs.peers[0].last_heard = SystemTime::now() - std::time::Duration::from_secs(300);
+    gs.add_peer(make_peer("ann"));
+    gs.mark_heard("ann");
+    let mut cid = make_peer("cid"); // known, never heard from
+    cid.online = false;
+    cid.last_heard = SystemTime::UNIX_EPOCH;
+    gs.add_peer(cid);
+    let h = Harness::new("expire", gs);
+    let mut rx = h.events.subscribe();
+    let (with_bob, with_ann) = {
+        let mut cm = h.collab_mgr.lock().await;
+        let b = cm.create_session("a", &make_peer("bob"), "");
+        let a = cm.create_session("b", &make_peer("ann"), "");
+        cm.get_session(b).unwrap().accept();
+        cm.get_session(a).unwrap().accept();
+        (b, a)
+    };
+    // a request still waiting for cid's answer
+    let pending = h.collab_mgr.lock().await.create_session("c", &make_peer("cid"), "");
+    h.runtime.expire_peers(std::time::Duration::from_secs(100)).await;
+
+    let mut offline = Vec::new();
+    let mut ended = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            OutgoingMsg::PeerOffline { handle } => offline.push(handle),
+            OutgoingMsg::CollabEnded { session_id, .. } => ended.push(session_id),
+            _ => {}
+        }
+    }
+    assert_eq!(offline, vec!["bob".to_string()]);
+    assert_eq!(ended, vec![with_bob]);
+    let mut open: Vec<u64> = h.collab_mgr.lock().await.open_sessions().iter().map(|s| s.0).collect();
+    open.sort();
+    let mut want = vec![with_ann, pending];
+    want.sort();
+    assert_eq!(open, want, "only the silent peer's session ends");
+    assert!(!h.guild_state.lock().await.find_peer("bob").unwrap().online);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Two daemons over the real encrypted peer link
+// ═══════════════════════════════════════════════════════════════
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn runtime_for(handle: &str, dir: &std::path::Path, port: u16) -> forge_net::peer::PeerRuntime {
+    use forge_net::crypto::{ContactBook, Identity};
+    use forge_net::transfer::FilePool;
+    use std::sync::Arc;
+    use tokio::sync::{broadcast, Mutex};
+    let mut gs = GuildState::new();
+    gs.my_handle = handle.to_string();
+    gs.guild_name = "test-guild".into();
+    gs.port = port;
+    let (events, _) = broadcast::channel(64);
+    forge_net::peer::PeerRuntime {
+        identity: Arc::new(Identity::load_or_create(dir).unwrap()),
+        contacts: Arc::new(Mutex::new(ContactBook::load(dir).unwrap())),
+        guild_state: Arc::new(Mutex::new(gs)),
+        file_pool: Arc::new(Mutex::new(FilePool::new())),
+        collab_mgr: Arc::new(Mutex::new(CollabManager::new())),
+        events,
+        listen_port: port,
+        rtc_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    }
+}
+
+async fn trust(a: &forge_net::peer::PeerRuntime, b_handle: &str, b: &forge_net::peer::PeerRuntime) {
+    let invite = forge_net::crypto::Invite {
+        handle: b_handle.to_string(),
+        guild: "test-guild".into(),
+        public_key_b64: b.identity.public_key_b64(),
+        fingerprint: b.identity.fingerprint(),
+        addr: Some(format!("127.0.0.1:{}", b.listen_port)),
+        relay: None,
+        signal_url: None,
+        signal_room: None,
+    };
+    a.contacts.lock().await.add_invite(invite).unwrap();
+}
+
+async fn next_event(
+    rx: &mut tokio::sync::broadcast::Receiver<OutgoingMsg>,
+    want: impl Fn(&OutgoingMsg) -> bool,
+) -> OutgoingMsg {
+    let fut = async {
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if want(&ev) {
+                return ev;
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+        .await
+        .expect("event never arrived")
+}
+
+#[tokio::test]
+async fn test_two_daemons_relay_edits_cursor_presence_and_end() {
+    use forge_net::peer::PeerMsg;
+    let base = std::env::temp_dir().join(format!("forge-test-pair-{}", std::process::id()));
+    let (pa, pb) = (free_port(), free_port());
+    let alice = runtime_for("alice", &base.join("a"), pa);
+    let bob = runtime_for("bob", &base.join("b"), pb);
+    trust(&alice, "bob", &bob).await;
+    trust(&bob, "alice", &alice).await;
+    for (rt, port) in [(&alice, pa), (&bob, pb)] {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            let _ = forge_net::peer::listen(port, rt).await;
+        });
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // a shared session on both sides
+    let text = "héllo";
+    let sid = {
+        let mut cm = alice.collab_mgr.lock().await;
+        let id = cm.create_session("f.txt", &make_peer("bob"), text);
+        cm.get_session(id).unwrap().accept();
+        id
+    };
+    {
+        let mut cm = bob.collab_mgr.lock().await;
+        cm.accept_session(sid, "f.txt", &make_peer("alice"), text);
+        cm.get_session(sid).unwrap().accept();
+    }
+    let mut bob_rx = bob.events.subscribe();
+
+    // presence: alice's first message brings her online on bob's side
+    alice
+        .send_to_handle("bob", PeerMsg::Presence { from: "alice".into(), guild: "test-guild".into(), file: "f.txt".into() })
+        .await
+        .unwrap();
+    let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::PeerOnline { .. })).await;
+    assert!(matches!(ev, OutgoingMsg::PeerOnline { ref handle, .. } if handle == "alice"));
+    // bob now knows alice from her heartbeat alone (no address in it):
+    // replies must still reach her through the trusted contact's address
+    let mut alice_rx = alice.events.subscribe();
+    bob.send_to_handle("alice", PeerMsg::Chat { from: "bob".into(), text: "hi back".into() })
+        .await
+        .expect("reply to a peer known only from its heartbeat");
+    next_event(&mut alice_rx, |e| matches!(e, OutgoingMsg::ChatRecv { .. })).await;
+
+    // an edit after the two-byte "é", as the editor sends it (byte offsets)
+    let ops = {
+        let mut cm = alice.collab_mgr.lock().await;
+        cm.get_session(sid).unwrap().local_edit("hé".len(), true, "→")
+    };
+    for op in ops {
+        let op_json = serde_json::to_string(&op).unwrap();
+        alice
+            .send_to_handle("bob", PeerMsg::CollabOp { session_id: sid, from: "alice".into(), op_json })
+            .await
+            .unwrap();
+    }
+    let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::CrdtRemote { .. })).await;
+    let json = serde_json::to_value(&ev).unwrap();
+    let op: serde_json::Value = serde_json::from_str(json["op_json"].as_str().unwrap()).unwrap();
+    assert_eq!(op["pos"], 3, "byte offset after \"hé\": {op}");
+    assert_eq!(op["is_insert"], true);
+    assert_eq!(op["text"], "→");
+    assert_eq!(bob.collab_mgr.lock().await.get_session(sid).unwrap().text(), "hé→llo");
+
+    // cursor relay, with the sender's color; a bad color is dropped
+    alice
+        .send_to_handle("bob", PeerMsg::Cursor { session_id: sid, from: "alice".into(), line: 0, col: 6, color: "#3fae5a".into() })
+        .await
+        .unwrap();
+    let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::CursorRemote { .. })).await;
+    match ev {
+        OutgoingMsg::CursorRemote { session_id, peer, line, col, color } => {
+            assert_eq!((session_id, peer.as_str(), line, col, color.as_str()), (sid, "alice", 0, 6, "#3fae5a"));
+        }
+        _ => unreachable!(),
+    }
+    alice
+        .send_to_handle("bob", PeerMsg::Cursor { session_id: sid, from: "alice".into(), line: 1, col: 0, color: "\u{1b}[31m".into() })
+        .await
+        .unwrap();
+    let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::CursorRemote { .. })).await;
+    assert!(matches!(ev, OutgoingMsg::CursorRemote { ref color, .. } if color.is_empty()));
+
+    // a cursor for a session alice is not part of is ignored, then the end arrives
+    alice
+        .send_to_handle("bob", PeerMsg::Cursor { session_id: sid + 1, from: "alice".into(), line: 9, col: 9, color: String::new() })
+        .await
+        .unwrap();
+    alice
+        .send_to_handle("bob", PeerMsg::CollabEnd { session_id: sid, from: "alice".into() })
+        .await
+        .unwrap();
+    let ev = next_event(&mut bob_rx, |e| {
+        matches!(e, OutgoingMsg::CollabEnded { .. } | OutgoingMsg::CursorRemote { .. })
+    })
+    .await;
+    assert!(matches!(ev, OutgoingMsg::CollabEnded { session_id, .. } if session_id == sid), "{ev:?}");
+    assert!(bob.collab_mgr.lock().await.open_sessions().is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_profile_colors_become_hex() {
+    use forge_net::peer::color_hex;
+    assert_eq!(color_hex("Magenta").as_deref(), Some("#c64fbd"));
+    assert_eq!(color_hex("#A0b1C2").as_deref(), Some("#a0b1c2"));
+    assert_eq!(color_hex("\u{1b}[31m"), None);
+    assert_eq!(color_hex("chartreuse"), None);
+}
+
+#[tokio::test]
+async fn test_ops_are_only_accepted_from_the_sessions_peer() {
+    use forge_net::peer::PeerMsg;
+    let base = std::env::temp_dir().join(format!("forge-test-forge-{}", std::process::id()));
+    let (pa, pb) = (free_port(), free_port());
+    let alice = runtime_for("alice", &base.join("a"), pa);
+    let bob = runtime_for("bob", &base.join("b"), pb);
+    trust(&alice, "bob", &bob).await;
+    trust(&bob, "alice", &alice).await;
+    for (rt, port) in [(&alice, pa), (&bob, pb)] {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            let _ = forge_net::peer::listen(port, rt).await;
+        });
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // bob co-edits with carol; alice tries to write into that session
+    let carol_sid = {
+        let mut cm = bob.collab_mgr.lock().await;
+        let id = cm.create_session("f", &make_peer("carol"), "abc");
+        cm.get_session(id).unwrap().accept();
+        id
+    };
+    let forged = r#"{"pos":0,"is_insert":true,"text":"evil"}"#.to_string();
+    let mut bob_rx = bob.events.subscribe();
+    alice
+        .send_to_handle("bob", PeerMsg::CollabOp { session_id: carol_sid, from: "alice".into(), op_json: forged })
+        .await
+        .unwrap();
+
+    // alice thinks she has a session bob does not know (bob restarted)
+    let lost = {
+        let mut cm = alice.collab_mgr.lock().await;
+        let id = cm.create_session("g", &make_peer("bob"), "x");
+        cm.get_session(id).unwrap().accept();
+        id
+    };
+    let mut alice_rx = alice.events.subscribe();
+    let op = {
+        let mut cm = alice.collab_mgr.lock().await;
+        cm.get_session(lost).unwrap().local_insert(0, 'y')
+    };
+    alice
+        .send_to_handle("bob", PeerMsg::CollabOp { session_id: lost, from: "alice".into(), op_json: serde_json::to_string(&op).unwrap() })
+        .await
+        .unwrap();
+    let ev = next_event(&mut alice_rx, |e| matches!(e, OutgoingMsg::CollabEnded { .. })).await;
+    assert!(matches!(ev, OutgoingMsg::CollabEnded { session_id, .. } if session_id == lost));
+    assert!(alice.collab_mgr.lock().await.open_sessions().is_empty());
+
+    // nothing from the forged op ever reached bob's editor
+    while let Ok(ev) = bob_rx.try_recv() {
+        assert!(!matches!(ev, OutgoingMsg::CrdtRemote { .. }), "forged op forwarded: {ev:?}");
+    }
+    assert_eq!(bob.collab_mgr.lock().await.get_session(carol_sid).unwrap().text(), "abc");
+    let _ = std::fs::remove_dir_all(base);
 }

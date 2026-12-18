@@ -349,6 +349,18 @@ impl ContactBook {
         self.save().map_err(|e| e.to_string())
     }
 
+    /// Trusted contacts that have a direct address.
+    pub fn reachable(&self) -> Vec<String> {
+        let mut handles: Vec<String> = self
+            .contacts
+            .values()
+            .filter(|c| c.addr.is_some())
+            .map(|c| c.handle.clone())
+            .collect();
+        handles.sort();
+        handles
+    }
+
     pub fn get(&self, handle: &str) -> Option<Contact> {
         self.contacts.get(handle).cloned()
     }

@@ -1,4 +1,6 @@
 #include "render.h"
+#include "textops.h"
+#include "wrap.h"
 #include "utf8.h"
 #include "buffer.h"
 #include "theme.h"
@@ -78,6 +80,9 @@ static void free_cell_bufs(RenderState *r) {
 /* ── Lifecycle ───────────────────────────────────────────────*/
 
 void render_init(RenderState *r, int width, int height) {
+    /* Start from zero: the row map, cfg/lsp pointers and every newer field
+       must not inherit stack garbage (render_free frees the row map). */
+    memset(r, 0, sizeof(*r));
     r->width         = width;
     r->height        = height;
     r->viewport_col  = 0;
@@ -110,6 +115,9 @@ void render_init(RenderState *r, int width, int height) {
 }
 
 void render_free(RenderState *r) {
+    free(r->row_line); free(r->row_seg); free(r->row_start); free(r->row_end);
+    r->row_line = NULL; r->row_seg = NULL; r->row_start = r->row_end = NULL;
+    r->row_map_cap = 0;
     free_cell_bufs(r);
     free(r->output_stream);
     free(r->syntax_tokens);
@@ -134,6 +142,16 @@ void render_set_status(RenderState *r, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(r->status_msg, sizeof(r->status_msg), fmt, ap);
     va_end(ap);
+    render_sanitize_text(r->status_msg);
+}
+
+/* Messages often carry text from files, peers and plugins: never let it
+   reach the terminal as control codes (C0, DEL, or UTF-8 encoded C1). */
+void render_sanitize_text(char *s) {
+    for (unsigned char *p = (unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) *p = ' ';
+        else if (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) { p[0] = ' '; p[1] = ' '; p++; }
+    }
 }
 
 void render_set_theme(RenderState *r, ForgeTheme *theme) {
@@ -190,6 +208,70 @@ static const char *visible_glyph(const char *src, size_t src_len, uint32_t cp,
     return src;
 }
 
+static int gutter_width(const RenderState *r, const UIRegistry *ui) {
+    (void)r;
+    return ui->slots[SLOT_GUTTER].visible ? ui->slots[SLOT_GUTTER].width : GUTTER_WIDTH;
+}
+
+/* Columns available for text (after gutter and the diagnostic column). */
+static int text_columns(const RenderState *r, const UIRegistry *ui) {
+    int c = r->width - gutter_width(r, ui) - 1;
+    return c < 1 ? 1 : c;
+}
+
+/* Visual rows of a logical line (1 when not wrapping). */
+static int line_rows(const RenderState *r, Buffer *b, int line, int cols) {
+    if (!r->soft_wrap) return 1;
+    char *t = buffer_get_line(b, line);
+    if (!t) return 1;
+    int n = wrap_line(t, strlen(t), cols, NULL, 0);
+    free(t);
+    return n;
+}
+
+static void cursor_visual(Buffer *b, int cols, int line, int byte, int *seg, int *col) {
+    char *t = buffer_get_line(b, line);
+    if (!t) { *seg = 0; *col = 0; return; }
+    wrap_locate(t, strlen(t), cols, byte < 0 ? 0 : (size_t)byte, seg, col);
+    free(t);
+}
+
+/* Move the top (line, seg) by `delta` visual rows, clamped to the file. */
+static void top_step(RenderState *r, Buffer *b, int cols, int *line, int *seg, int delta) {
+    int total = (int)buffer_line_count(b);
+    while (delta > 0) {
+        int rows = line_rows(r, b, *line, cols);
+        if (*seg + 1 < rows) (*seg)++;
+        else if (*line + 1 < total) { (*line)++; *seg = 0; }
+        else break;
+        delta--;
+    }
+    while (delta < 0) {
+        if (*seg > 0) (*seg)--;
+        else if (*line > 0) { (*line)--; *seg = line_rows(r, b, *line, cols) - 1; }
+        else break;
+        delta++;
+    }
+}
+
+/* Visual rows from (l0,s0) to (l1,s1); positive when the second is below. */
+static int visual_distance(RenderState *r, Buffer *b, int cols, int l0, int s0, int l1, int s1) {
+    if (l0 == l1) return s1 - s0;
+    int sign = 1;
+    if (l1 < l0 || (l1 == l0 && s1 < s0)) {
+        int t = l0; l0 = l1; l1 = t;
+        t = s0; s0 = s1; s1 = t;
+        sign = -1;
+    }
+    int d = line_rows(r, b, l0, cols) - s0;
+    for (int l = l0 + 1; l < l1; l++) {
+        d += line_rows(r, b, l, cols);
+        if (d > 100000) break;
+    }
+    d += s1;
+    return sign * d;
+}
+
 static void adjust_scroll(RenderState *r, Buffer *b, UIRegistry *ui, int cx, int cy, int text_rows) {
     /* Scrolloff: keep cursor this many lines from the viewport edge */
     int scrolloff = 0;
@@ -198,6 +280,32 @@ static void adjust_scroll(RenderState *r, Buffer *b, UIRegistry *ui, int cx, int
     /* Clamp scrolloff to half the visible area to avoid jitter */
     if (scrolloff > text_rows / 2)
         scrolloff = text_rows / 2;
+    if (text_rows < 1) text_rows = 1;
+
+    int cols = text_columns(r, ui);
+    if (r->soft_wrap) {
+        r->scroll_col = 0;
+        int total = (int)buffer_line_count(b);
+        if (r->scroll_row >= total) { r->scroll_row = total > 0 ? total - 1 : 0; r->wrap_seg = 0; }
+        int rows0 = line_rows(r, b, r->scroll_row, cols);
+        if (r->wrap_seg >= rows0) r->wrap_seg = rows0 - 1;
+        if (r->wrap_seg < 0) r->wrap_seg = 0;
+        int cseg = 0, ccol = 0;
+        cursor_visual(b, cols, cy, cx, &cseg, &ccol);
+        int d = visual_distance(r, b, cols, r->scroll_row, r->wrap_seg, cy, cseg);
+        if (d < scrolloff) {
+            /* Cursor above the top margin: put it `scrolloff` rows down. */
+            r->scroll_row = cy;
+            r->wrap_seg = cseg;
+            top_step(r, b, cols, &r->scroll_row, &r->wrap_seg, -scrolloff);
+        } else if (d >= text_rows - scrolloff) {
+            r->scroll_row = cy;
+            r->wrap_seg = cseg;
+            top_step(r, b, cols, &r->scroll_row, &r->wrap_seg, -(text_rows - 1 - scrolloff));
+        }
+        return;
+    }
+    r->wrap_seg = 0;
 
     if (cy < r->scroll_row + scrolloff)
         r->scroll_row = cy - scrolloff;
@@ -205,19 +313,74 @@ static void adjust_scroll(RenderState *r, Buffer *b, UIRegistry *ui, int cx, int
         r->scroll_row = cy - text_rows + 1 + scrolloff;
     if (r->scroll_row < 0) r->scroll_row = 0;
 
-    int gutter_w = ui->slots[SLOT_GUTTER].visible ? ui->slots[SLOT_GUTTER].width : 0;
-    int text_cols = r->width - gutter_w;
     char *line = buffer_get_line(b, cy);
     int visual_cx = line ? (int)utf8_display_col(line, strlen(line), (size_t)cx) : cx;
     free(line);
     if (visual_cx < r->scroll_col)
         r->scroll_col = visual_cx;
-    if (visual_cx >= r->scroll_col + text_cols)
-        r->scroll_col = visual_cx - text_cols + 1;
+    if (visual_cx >= r->scroll_col + cols)
+        r->scroll_col = visual_cx - cols + 1;
     if (r->scroll_col < 0) r->scroll_col = 0;
 }
 
+static bool ensure_row_map(RenderState *r, int n) {
+    if (n <= r->row_map_cap) return true;
+    int *l = realloc(r->row_line, (size_t)n * sizeof(int));
+    if (l) r->row_line = l;
+    int *sg = realloc(r->row_seg, (size_t)n * sizeof(int));
+    if (sg) r->row_seg = sg;
+    size_t *a = realloc(r->row_start, (size_t)n * sizeof(size_t));
+    if (a) r->row_start = a;
+    size_t *e = realloc(r->row_end, (size_t)n * sizeof(size_t));
+    if (e) r->row_end = e;
+    if (!l || !sg || !a || !e) return false;
+    r->row_map_cap = n;
+    return true;
+}
 
+/* Fill the screen-row map for this frame. Rows past EOF get line numbers
+   past the end with seg 0. row_end is SIZE_MAX for "to end of line". */
+static void build_row_map(RenderState *r, Buffer *b, int text_rows, int cols) {
+    if (text_rows < 0) text_rows = 0;
+    if (!ensure_row_map(r, text_rows > 0 ? text_rows : 1)) return;
+    int total = (int)buffer_line_count(b);
+    int y = 0;
+    int line = r->scroll_row;
+    int seg = r->soft_wrap ? r->wrap_seg : 0;
+    size_t stack[64];
+    while (y < text_rows) {
+        if (line >= total || !r->soft_wrap) {
+            r->row_line[y] = line;
+            r->row_seg[y] = 0;
+            r->row_start[y] = 0;
+            r->row_end[y] = (size_t)-1;
+            y++;
+            line++;
+            continue;
+        }
+        char *t = buffer_get_line(b, line);
+        size_t len = t ? strlen(t) : 0;
+        int n = wrap_line(t ? t : "", len, cols, stack, 64);
+        size_t *st = stack;
+        size_t *heap = NULL;
+        if (n > 64 && (heap = malloc((size_t)n * sizeof(size_t)))) {
+            wrap_line(t, len, cols, heap, n);
+            st = heap;
+        } else if (n > 64) {
+            n = 64;
+        }
+        for (int k = seg; k < n && y < text_rows; k++, y++) {
+            r->row_line[y] = line;
+            r->row_seg[y] = k;
+            r->row_start[y] = st[k];
+            r->row_end[y] = k + 1 < n ? st[k + 1] : (size_t)-1;
+        }
+        free(heap);
+        free(t);
+        seg = 0;
+        line++;
+    }
+}
 
 /* ══════════════════════════════════════════════════════════════
    Syntax highlighting — simple state-machine tokenizer
@@ -718,35 +881,27 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
         : cx + 1;
     free(cursor_line);
 
-    stream_printf(r, "\x1b[%d;%dH", r->height, r->viewport_col + 1);
+    stream_printf(r, "\x1b[%d;%dH", r->viewport_row + r->height, r->viewport_col + 1);
 
     if (r->theme) {
         ForgeTheme *t = r->theme;
-        const char *mode_badge = !r->modal_editing ? "  FORGE  " :
+        const char *mode_badge = r->macro_recording ? "  REC  " :
+                                 !r->modal_editing ? "  FORGE  " :
                                  (r->insert_mode ? " INSERT " :
                                   (r->visual_mode ? " VISUAL " : " NORMAL "));
 
         /* ── Left: Mode badge ── */
-        stream_bg(r, t->statusbar_accent);
+        stream_bg(r, r->macro_recording ? t->error : t->statusbar_accent);
         stream_fg(r, t->statusbar_bg);
         stream_str(r, ESC_BOLD);
         stream_str(r, mode_badge);
         stream_str(r, ESC_RESET);
 
         /* Powerline separator from accent to statusbar bg */
-        stream_fg(r, t->statusbar_accent);
+        stream_fg(r, r->macro_recording ? t->error : t->statusbar_accent);
         stream_bg(r, t->statusbar_bg);
         stream_str(r, "\xee\x82\xb0");
         int left_len = (int)strlen(mode_badge) + 1; /* badge + powerline char */
-
-        /* ── Left: Status message ── */
-        stream_fg(r, t->statusbar_fg);
-        stream_bg(r, t->statusbar_bg);
-        const char *msg = r->status_msg[0] ? r->status_msg : "ready";
-        stream_str(r, " ");
-        stream_str(r, msg);
-        stream_str(r, " ");
-        left_len += (int)utf8_display_width(msg, strlen(msg)) + 2;
 
         /* ── Right section ── */
         char right_buf[256] = "";
@@ -762,11 +917,11 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
                                    ? r->tab_names[r->active_tab] : NULL;
         const char *lsp_name = (r->lsp && r->lsp->running && r->lsp->initialized)
                                    ? r->lsp->server_name : NULL;
-        const char *fields[8];
-        char field_storage[8][256];
+        const char *fields[STATUSBAR_MAX_FIELDS + 1];
+        char field_storage[STATUSBAR_MAX_FIELDS + 1][256];
         int field_count = 0;
         if (r->cfg) {
-            for (int i = 0; i < r->cfg->statusbar_widget_count && field_count < 8; i++) {
+            for (int i = 0; i < r->cfg->statusbar_widget_count && field_count < STATUSBAR_MAX_FIELDS; i++) {
                 const char *name = r->cfg->statusbar_widgets[i];
                 char field[96];
                 field[0] = '\0';
@@ -782,9 +937,29 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
                 else if (strcmp(name, "theme") == 0)
                     snprintf(field, sizeof(field), "%s", t->name);
                 else if (strcmp(name, "encoding") == 0)
-                    snprintf(field, sizeof(field), "UTF-8");
+                    snprintf(field, sizeof(field), "UTF-8 %s", r->crlf ? "CRLF" : "LF");
                 else if (strcmp(name, "line_count") == 0)
                     snprintf(field, sizeof(field), "%zu lines", total_lines);
+                else if (strcmp(name, "scroll") == 0) {
+                    /* Where the view is: All / Top / Bot / NN% */
+                    int rows = r->text_rows_last > 0 ? r->text_rows_last : 1;
+                    int last = r->row_line ? r->row_line[rows - 1] : r->scroll_row + rows - 1;
+                    if (r->scroll_row == 0 && (size_t)last >= total_lines - (total_lines > 0))
+                        snprintf(field, sizeof(field), "All");
+                    else if (r->scroll_row == 0)
+                        snprintf(field, sizeof(field), "Top");
+                    else if ((size_t)last >= total_lines - 1)
+                        snprintf(field, sizeof(field), "Bot");
+                    else
+                        snprintf(field, sizeof(field), "%d%%",
+                                 (int)((size_t)r->scroll_row * 100 / (total_lines ? total_lines : 1)));
+                } else if (strcmp(name, "clock") == 0) {
+                    time_t now = time(NULL);
+                    struct tm tmv;
+                    if (localtime_r(&now, &tmv)) strftime(field, sizeof(field), "%H:%M", &tmv);
+                } else if (strcmp(name, "wrap") == 0) {
+                    if (r->soft_wrap) snprintf(field, sizeof(field), "Wrap");
+                }
                 else
                     continue;
                 if (field[0]) {
@@ -793,6 +968,14 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
                     field_count++;
                 }
             }
+        }
+        for (int i = 0; i < r->extra_status_count && i < 8 &&
+                        field_count < STATUSBAR_MAX_FIELDS + 1; i++) {
+            if (!r->extra_status[i][0]) continue;
+            snprintf(field_storage[field_count], sizeof(field_storage[field_count]), "%s",
+                     r->extra_status[i]);
+            fields[field_count] = field_storage[field_count];
+            field_count++;
         }
         if (!r->cfg) {
             char fallback[256];
@@ -806,17 +989,68 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
             fields[field_count] = field_storage[field_count];
             field_count++;
         }
-        for (int i = 0; i < field_count; i++) {
-            if (i) {
+        /* Too narrow: drop fields from the front (filename first) until the
+           rest fit, keeping plugin segments and the cursor position. A
+           status message keeps up to 48 columns before fields are shown. */
+        int msg_need = r->status_msg[0]
+            ? (int)utf8_display_width(r->status_msg, strlen(r->status_msg)) : 0;
+        if (msg_need > 48) msg_need = 48;
+        for (int first = 0; first <= field_count; first++) {
+            right_buf[0] = '\0';
+            for (int i = first; i < field_count; i++) {
+                if (i > first) {
+                    size_t used = strlen(right_buf);
+                    if (used + sizeof(" │ ") <= sizeof(right_buf))
+                        strncat(right_buf, " │ ", sizeof(right_buf) - used - 1);
+                }
                 size_t used = strlen(right_buf);
-                if (used + sizeof(" │ ") <= sizeof(right_buf))
-                    strncat(right_buf, " │ ", sizeof(right_buf) - used - 1);
+                if (used < sizeof(right_buf) - 1)
+                    strncat(right_buf, fields[i], sizeof(right_buf) - used - 1);
             }
-            size_t used = strlen(right_buf);
-            if (used < sizeof(right_buf) - 1)
-                strncat(right_buf, fields[i], sizeof(right_buf) - used - 1);
+            right_len = (int)utf8_display_width(right_buf, strlen(right_buf));
+            if (right_len <= r->width - left_len - 4 - msg_need) break;
         }
-        right_len = (int)utf8_display_width(right_buf, strlen(right_buf));
+        if (right_len > r->width - left_len - 4) {
+            right_buf[0] = '\0';
+            right_len = 0;
+        }
+
+        /* ── Left: Status message (clipped so the bar never wraps) ── */
+        stream_fg(r, t->statusbar_fg);
+        stream_bg(r, t->statusbar_bg);
+        const char *msg = r->status_msg[0] ? r->status_msg : "ready";
+        int msg_room = r->width - left_len - right_len - 3;
+        if (msg_room < 0) msg_room = 0;
+        stream_str(r, " ");
+        {
+            size_t ml = strlen(msg), i = 0;
+            int used = 0;
+            /* Long paths: keep the end, which holds the file name. */
+            int total = (int)utf8_display_width(msg, ml);
+            if (total > msg_room && msg_room > 1) {
+                while (i < ml && total > msg_room - 1) {
+                    size_t nx = utf8_grapheme_next(msg, ml, i);
+                    int w = utf8_grapheme_width(msg, ml, i);
+                    total -= w > 0 ? w : 0;
+                    i = nx;
+                }
+                stream_str(r, "…");
+                used = 1;
+            }
+            while (i < ml) {
+                size_t nx = utf8_grapheme_next(msg, ml, i);
+                int w = utf8_grapheme_width(msg, ml, i);
+                if (w < 0) w = 0;
+                if (used + w > msg_room) break;
+                unsigned char ch = (unsigned char)msg[i];
+                if (ch < 0x20 || ch == 0x7f) stream_append(r, " ", 1);
+                else stream_append(r, msg + i, (int)(nx - i));
+                used += w;
+                i = nx;
+            }
+            left_len += used + 2;
+        }
+        stream_str(r, " ");
 
         int pad = r->width - left_len - right_len;
         if (pad < 0) pad = 0;
@@ -828,7 +1062,8 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
         stream_str(r, "\x1b[7m\x1b[1m");
 
         char left[256];
-        const char *mode_badge = !r->modal_editing ? "FORGE" :
+        const char *mode_badge = r->macro_recording ? "REC" :
+                                 !r->modal_editing ? "FORGE" :
                                  (r->insert_mode ? "INSERT" :
                                   (r->visual_mode ? "VISUAL" : "NORMAL"));
         int ll = snprintf(left, sizeof(left), "  %s  │  %s", mode_badge,
@@ -848,24 +1083,23 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
 static Widget gutter_widget;
 static Widget content_widget;
 static Widget statusbar_widget;
-static Widget timeline_widget_inst;
 
 /* ── Timeline scrubber widget ───────────────────────────────── */
 
-static void timeline_widget_render(Widget *self, RenderState *r, Buffer *b) {
-    (void)self; (void)b;
-    if (!r->git || !r->git->timeline_visible || r->git->commit_count == 0)
+void render_timeline_at(RenderState *r, int row, int col, int width) {
+    if (!r->git || r->git->commit_count == 0 || width < 20)
         return;
 
     ForgeTheme *t = r->theme;
     if (!t) return;
 
-    int timeline_row = r->height - TIMELINE_HEIGHT;
-    int width = r->width;
+    int saved_len = r->out_len;
+    int timeline_row = row;
     GitState *gs = r->git;
+    int vcol = col - 1;
 
     /* ── Top border ──────────────────────────────────────── */
-    stream_printf(r, "\x1b[%d;%dH", timeline_row, r->viewport_col + 1);
+    stream_printf(r, "\x1b[%d;%dH", timeline_row, vcol + 1);
     stream_bg(r, t->gutter_bg);
     stream_fg(r, t->accent);
     stream_str(r, "─");
@@ -874,7 +1108,7 @@ static void timeline_widget_render(Widget *self, RenderState *r, Buffer *b) {
     stream_str(r, ESC_RESET);
 
     /* ── Commit strip ────────────────────────────────────── */
-    stream_printf(r, "\x1b[%d;%dH", timeline_row + 1, r->viewport_col + 1);
+    stream_printf(r, "\x1b[%d;%dH", timeline_row + 1, vcol + 1);
     stream_bg(r, t->gutter_bg);
     stream_fg(r, t->gutter_fg);
     stream_str(r, " ◄ ");
@@ -939,7 +1173,7 @@ static void timeline_widget_render(Widget *self, RenderState *r, Buffer *b) {
     stream_str(r, ESC_RESET);
 
     /* ── Detail row (message + author + date) ────────────── */
-    stream_printf(r, "\x1b[%d;%dH", timeline_row + 2, r->viewport_col + 1);
+    stream_printf(r, "\x1b[%d;%dH", timeline_row + 2, vcol + 1);
     stream_bg(r, t->gutter_bg);
     stream_fg(r, t->statusbar_fg);
 
@@ -979,6 +1213,10 @@ static void timeline_widget_render(Widget *self, RenderState *r, Buffer *b) {
     }
 
     stream_str(r, ESC_RESET);
+    if (r->out_len > saved_len) {
+        (void)write(STDOUT_FILENO, r->output_stream + saved_len, (size_t)(r->out_len - saved_len));
+        r->out_len = saved_len;
+    }
 }
 
 /* ── Inline blame rendering ─────────────────────────────────── */
@@ -990,11 +1228,11 @@ static void blame_render(RenderState *r, int cy) {
     ForgeTheme *t = r->theme;
     if (!t) return;
 
-    int text_rows = r->height - 1;
-    if (r->git->timeline_visible) text_rows -= TIMELINE_HEIGHT;
+    int text_rows = r->text_rows_last;
 
     for (int y = 0; y < text_rows; y++) {
-        int logical = r->scroll_row + y;
+        int logical = r->row_line ? r->row_line[y] : r->scroll_row + y;
+        if (r->row_seg && r->row_seg[y] > 0) continue; /* wrapped continuation */
         if (logical < 0 || logical >= r->git->blame_count) continue;
 
         GitBlameLine *bl = &r->git->blame[logical];
@@ -1003,7 +1241,7 @@ static void blame_render(RenderState *r, int cy) {
         int blame_col = r->width - BLAME_COL_WIDTH;
         if (blame_col < GUTTER_WIDTH + 20) continue;  /* too narrow */
 
-        stream_printf(r, "\x1b[%d;%dH", y + 1, blame_col + r->viewport_col);
+        stream_printf(r, "\x1b[%d;%dH", y + 1 + r->viewport_row, blame_col + r->viewport_col);
 
         /* Format relative time */
         char timestr[16];
@@ -1083,13 +1321,6 @@ void ui_register_builtins(UIRegistry *ui) {
     statusbar_widget.priority = 10;
     statusbar_widget.render = statusbar_widget_render;
     ui_register_widget(ui, SLOT_STATUSBAR, &statusbar_widget);
-
-    memset(&timeline_widget_inst, 0, sizeof(timeline_widget_inst));
-    strncpy(timeline_widget_inst.name, "git_timeline", sizeof(timeline_widget_inst.name) - 1);
-    timeline_widget_inst.visible = true;
-    timeline_widget_inst.priority = 20;
-    timeline_widget_inst.render = timeline_widget_render;
-    ui_register_widget(ui, SLOT_BOTTOMBAR, &timeline_widget_inst);
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -1128,14 +1359,8 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
         }
     }
 
-    int text_rows = r->height - 1;
-    /* Reduce text area when timeline is visible */
-    if (r->git && r->git->timeline_visible && r->git->commit_count > 0)
-        text_rows -= TIMELINE_HEIGHT;
-    /* Reduce text area when references panel is visible */
-    if (r->refs_panel_visible)
-        text_rows -= REFS_PANEL_HEIGHT;
-    adjust_scroll(r, b, ui, cx, cy, text_rows);
+    bool reserve_ok = render_prepare_view(r, b, ui, cx, cy);
+    int text_rows = r->text_rows_last;
 
     r->out_len = 0;
     stream_str(r, ESC_HIDE_CURSOR);
@@ -1148,7 +1373,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
             stream_bg(r, r->theme->bg);
             /* Fill every cell with background */
             for (int y = 0; y < r->height; y++) {
-                stream_printf(r, "\x1b[%d;%dH", y + 1, r->viewport_col + 1);
+                stream_printf(r, "\x1b[%d;%dH", y + 1 + r->viewport_row, r->viewport_col + 1);
                 for (int x = 0; x < r->width; x++)
                     stream_append(r, " ", 1);
             }
@@ -1159,89 +1384,13 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
             memset(r->front_buffer[y], 0, r->width + 1);
     }
 
-    /* ── Tab bar (when multiple buffers open) ──────────────── */
-    bool show_tabs = r->tab_count > 1;
-    if (show_tabs) {
-        text_rows--;  /* reserve top row for tab bar */
-
-        stream_printf(r, "\x1b[1;%dH", r->viewport_col + 1);
-        if (r->theme) {
-            ForgeTheme *t = r->theme;
-            stream_bg(r, t->gutter_bg);
-            int col_used = 0;
-            for (int i = 0; i < r->tab_count && i < 32; i++) {
-                bool active = (i == r->active_tab);
-                const char *name = r->tab_names[i][0] ? r->tab_names[i] : "[scratch]";
-
-                if (active) {
-                    /* Powerline: transition gutter_bg → bg (active body) */
-                    stream_fg(r, t->bg);
-                    stream_bg(r, t->gutter_bg);
-                    stream_str(r, "\xee\x82\xb0");
-                    col_used++;
-
-                    /* Active tab body: use editor bg for "raised" effect */
-                    stream_bg(r, t->bg);
-                    stream_fg(r, t->statusbar_accent);
-                    stream_str(r, ESC_BOLD);
-                    char tab_label[80];
-                    int tl = snprintf(tab_label, sizeof(tab_label), " %s ", name);
-                    stream_append(r, tab_label, tl < (int)sizeof(tab_label) ? tl : (int)sizeof(tab_label) - 1);
-                    col_used += tl;
-                    stream_str(r, ESC_RESET);
-
-                    /* Powerline: transition bg → gutter_bg */
-                    stream_fg(r, t->bg);
-                    stream_bg(r, t->gutter_bg);
-                    stream_str(r, "\xee\x82\xb0");
-                    col_used++;
-                } else {
-                    /* Inactive tab: dim text on gutter background */
-                    stream_bg(r, t->gutter_bg);
-                    stream_fg(r, t->gutter_fg);
-                    char tab_label[80];
-                    int tl = snprintf(tab_label, sizeof(tab_label), " %s ", name);
-                    stream_append(r, tab_label, tl < (int)sizeof(tab_label) ? tl : (int)sizeof(tab_label) - 1);
-                    col_used += tl;
-
-                    /* Dim separator between inactive tabs */
-                    if (i < r->tab_count - 1 && i + 1 != r->active_tab) {
-                        stream_fg(r, t->gutter_fg);
-                        stream_str(r, "│");
-                        col_used++;
-                    }
-                }
-            }
-            /* Fill remainder of tab bar */
-            stream_bg(r, t->gutter_bg);
-            for (int i = col_used; i < r->width; i++)
-                stream_append(r, " ", 1);
-            stream_str(r, ESC_RESET);
-        } else {
-            /* Fallback: no theme */
-            stream_str(r, "\x1b[7m");
-            int col_used = 0;
-            for (int i = 0; i < r->tab_count && i < 32; i++) {
-                bool active = (i == r->active_tab);
-                const char *name = r->tab_names[i][0] ? r->tab_names[i] : "[scratch]";
-                char tab_label[80];
-                int tl;
-                if (active)
-                    tl = snprintf(tab_label, sizeof(tab_label), "[%s]", name);
-                else
-                    tl = snprintf(tab_label, sizeof(tab_label), " %s ", name);
-                stream_append(r, tab_label, tl < (int)sizeof(tab_label) ? tl : (int)sizeof(tab_label) - 1);
-                col_used += tl;
-            }
-            for (int i = col_used; i < r->width; i++)
-                stream_append(r, " ", 1);
-            stream_str(r, ESC_RESET);
-        }
-    }
+    /* The tab bar is a dock widget now (see main.c); this view only draws
+       text rows and its status bar. */
     stream_str(r, ESC_RESET);
 
     /* Offset row indices when tab bar is present */
-    int row_offset = show_tabs ? 1 : 0;
+    int row_offset = r->viewport_row;
+    r->bottom_reserved_row = reserve_ok ? text_rows + 1 + row_offset : 0;
 
     size_t total_lines = buffer_line_count(b);
 
@@ -1283,6 +1432,9 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
         }
     }
 
+    int cached_line_no = -1;
+    char *cached_line = NULL;
+    HighlightKind *cached_hl = NULL;
     for (int y = 0; y < text_rows; y++) {
         if (memcmp(r->front_buffer[y], r->back_buffer[y], r->width) == 0
             && !r->theme)
@@ -1290,7 +1442,8 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
         stream_printf(r, "\x1b[%d;%dH", y + 1 + row_offset, r->viewport_col + 1);
         stream_str(r, ESC_RESET);
 
-        int logical = r->scroll_row + y;
+        int logical = r->row_line ? r->row_line[y] : r->scroll_row + y;
+        int seg = r->row_seg ? r->row_seg[y] : 0;
         int is_cursor_row = (logical == cy);
         char *row = r->back_buffer[y];
 
@@ -1308,10 +1461,20 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
             else
                 stream_fg(r, t->gutter_fg);
 
-            if ((size_t)logical < total_lines) {
-                stream_append(r, row, gutter_w - 1);
+            if ((size_t)logical < total_lines && seg > 0) {
+                /* Continuation of a wrapped line */
                 stream_fg(r, t->gutter_fg);
-                stream_append(r, row + gutter_w - 1, 1);
+                for (int gi = 0; gi < gutter_w - 2; gi++) stream_append(r, " ", 1);
+                stream_str(r, gutter_w >= 2 ? "\xe2\x86\xaa" : "");
+                stream_append(r, " ", 1);
+            } else if ((size_t)logical < total_lines) {
+                char num[24];
+                int nl = snprintf(num, sizeof(num), "%*d", gutter_w - 1, logical + 1);
+                if (nl > gutter_w - 1) nl = gutter_w - 1; /* very long files: keep low digits */
+                stream_append(r, num + (strlen(num) - (size_t)nl), nl);
+                stream_fg(r, t->gutter_fg);
+                stream_append(r, " ", 1);
+                (void)row;
             } else {
                 /* Past EOF: dim tilde */
                 stream_fg(r, t->gutter_fg);
@@ -1320,7 +1483,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
             }
 
             /* ── Diagnostic / Git diff marker after gutter ──*/
-            int diag = render_get_diag_severity(r, logical);
+            int diag = seg == 0 ? render_get_diag_severity(r, logical) : 0;
             if (diag == DIAG_ERROR) {
                 stream_fg(r, t->error);
                 stream_bg(r, row_bg);
@@ -1355,12 +1518,17 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
 
             /* ── Text portion with syntax highlighting ──────*/
             if ((size_t)logical < total_lines) {
-                char *line = buffer_get_line(b, logical);
-                int llen = line ? (int)strlen(line) : 0;
-
-                /* Highlight the full line */
-                HighlightKind *hl = NULL;
-                if (llen > 0) {
+                /* A wrapped line spans several rows: highlight it once. */
+                if (cached_line_no != logical) {
+                    free(cached_hl);
+                    free(cached_line);
+                    cached_hl = NULL;
+                    cached_line = NULL;
+                    cached_line_no = logical;
+                    char *line = buffer_get_line(b, logical);
+                    int llen = line ? (int)strlen(line) : 0;
+                    HighlightKind *hl = NULL;
+                    if (llen > 0) {
                     hl = malloc(llen * sizeof(HighlightKind));
                     memset(hl, 0, llen * sizeof(HighlightKind));
                     highlight_line(line, llen, hl, &syntax_state, language);
@@ -1377,9 +1545,18 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                     HighlightKind dummy;
                     highlight_line("", 0, &dummy, &syntax_state, language);
                 }
+                    cached_line = line;
+                    cached_hl = hl;
+                }
+                char *line = cached_line;
+                HighlightKind *hl = cached_hl;
+                int llen = line ? (int)strlen(line) : 0;
 
                 int text_cols = r->width - gutter_w - 1; /* -1 for diag col */
-                int start_col = r->scroll_col;
+                int start_col = r->soft_wrap ? 0 : r->scroll_col;
+                size_t seg_start = r->soft_wrap && r->row_start ? r->row_start[y] : 0;
+                size_t seg_end = r->soft_wrap && r->row_end && r->row_end[y] != (size_t)-1
+                                     ? r->row_end[y] : (size_t)llen;
                 ThemeColor prev_color = t->fg;
                 bool first = true;
 
@@ -1420,13 +1597,38 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                     sel_bg_color = (ThemeColor){80, 80, 120};
                 }
 
-                size_t byte_pos = line
+                size_t byte_pos = r->soft_wrap ? seg_start : line
                     ? utf8_byte_col(line, (size_t)llen, (size_t)start_col) : 0;
-                size_t display_pos = line
+                size_t display_pos = r->soft_wrap ? 0 : line
                     ? utf8_display_col(line, (size_t)llen, byte_pos) : 0;
+
+                /* Search matches on this line: first hit ending after the
+                   line start (binary search), then walk forward. */
+                size_t line_off = 0;
+                long hit = -1;
+                if (r->search_hits && r->search_hit_count > 0 && line) {
+                    line_off = buffer_line_to_offset(b, (size_t)logical);
+                    long lo = 0, hi = r->search_hit_count;
+                    while (lo < hi) {
+                        long mid = lo + (hi - lo) / 2;
+                        if (r->search_hits[mid].start + r->search_hits[mid].len <= line_off)
+                            lo = mid + 1;
+                        else
+                            hi = mid;
+                    }
+                    if (lo < r->search_hit_count) hit = lo;
+                }
+                ThemeColor match_bg = {
+                    (uint8_t)((t->warning.r + t->bg.r * 3) / 4),
+                    (uint8_t)((t->warning.g + t->bg.g * 3) / 4),
+                    (uint8_t)((t->warning.b + t->bg.b * 3) / 4)};
+                ThemeColor match_cur_bg = {
+                    (uint8_t)((t->warning.r * 2 + t->bg.r) / 3),
+                    (uint8_t)((t->warning.g * 2 + t->bg.g) / 3),
+                    (uint8_t)((t->warning.b * 2 + t->bg.b) / 3)};
                 int x = 0;
                 while (x < text_cols) {
-                    if (!line || byte_pos >= (size_t)llen) {
+                    if (!line || byte_pos >= (size_t)llen || byte_pos >= seg_end) {
                         stream_bg(r, row_bg);
                         stream_append(r, " ", 1);
                         x++;
@@ -1440,8 +1642,9 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                                                      byte_pos);
                     size_t n = next - byte_pos;
                     if (!n) break;
-                    int width = utf8_grapheme_width(line, (size_t)llen,
-                                                    byte_pos);
+                    int width = utf8_cell_width_at(line, (size_t)llen,
+                                                   byte_pos, display_pos);
+                    bool is_tab = line[byte_pos] == '\t';
                     if (display_pos < (size_t)start_col) {
                         /* The left half of a wide glyph is scrolled away. */
                         size_t hidden = (size_t)start_col - display_pos;
@@ -1459,7 +1662,27 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
 
                     bool in_selection = sel_start_col >= 0 &&
                         (int)byte_pos >= sel_start_col && (int)byte_pos < sel_end_col;
-                    stream_bg(r, in_selection ? sel_bg_color : row_bg);
+                    bool is_bracket = r->bracket_hl &&
+                        ((logical == r->bracket_line[0] && (int)byte_pos == r->bracket_col[0]) ||
+                         (logical == r->bracket_line[1] && (int)byte_pos == r->bracket_col[1]));
+                    int in_hit = 0; /* 1 = match, 2 = current match */
+                    if (hit >= 0) {
+                        size_t abs = line_off + byte_pos;
+                        while (hit < r->search_hit_count &&
+                               r->search_hits[hit].start + r->search_hits[hit].len <= abs)
+                            hit++;
+                        if (hit >= r->search_hit_count) hit = -1;
+                        else if (r->search_hits[hit].start <= abs)
+                            in_hit = hit == r->search_hit_current ? 2 : 1;
+                    }
+                    stream_bg(r, in_hit == 2 ? match_cur_bg
+                                 : in_selection ? sel_bg_color
+                                 : in_hit ? match_bg
+                                 : is_bracket ? t->gutter_bg : row_bg);
+                    if (is_bracket) {
+                        stream_str(r, "\x1b[1;4m");
+                        first = true; /* re-emit colour after the attribute */
+                    }
                     HighlightKind kind = hl ? hl[byte_pos] : HL_NORMAL;
                     ThemeColor fc = hl_to_color(t, kind);
                     if (first || fc.r != prev_color.r ||
@@ -1473,6 +1696,14 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                         first = false;
                     }
 
+                    if (is_tab) {
+                        /* Expand to the next tab stop. */
+                        for (int k = 0; k < width && x < text_cols; k++, x++)
+                            stream_append(r, " ", 1);
+                        display_pos += (size_t)width;
+                        byte_pos = next;
+                        continue;
+                    }
                     if (width <= 0) {
                         char replacement[4];
                         size_t glyph_len;
@@ -1494,11 +1725,13 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                         x += width;
                         display_pos += (size_t)width;
                     }
+                    if (is_bracket) {
+                        stream_str(r, "\x1b[22;24m");
+                        first = true;
+                    }
                     byte_pos = next;
                 }
 
-                if (hl) free(hl);
-                if (line) free(line);
             } else {
                 /* Past EOF: fill with background */
                 int fill = r->width - gutter_w - 1;
@@ -1534,12 +1767,19 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                     size_t next = utf8_grapheme_next(plain_line, plain_len,
                                                      byte_pos);
                     size_t n = next - byte_pos;
-                    int width = utf8_grapheme_width(plain_line, plain_len,
-                                                    byte_pos);
+                    int width = utf8_cell_width_at(plain_line, plain_len,
+                                                   byte_pos, display_pos);
                     char replacement[4];
                     size_t glyph_len;
                     const char *glyph = visible_glyph(plain_line + byte_pos, n,
                                                       cp, replacement, &glyph_len);
+                    if (plain_line[byte_pos] == '\t' && display_pos >= (size_t)r->scroll_col) {
+                        for (int k = 0; k < width && x < cols; k++, x++)
+                            stream_append(r, " ", 1);
+                        display_pos += (size_t)width;
+                        byte_pos = next;
+                        continue;
+                    }
                     if (display_pos < (size_t)r->scroll_col) {
                         int hidden = r->scroll_col - (int)display_pos;
                         int spaces = width > hidden ? width - hidden : 1;
@@ -1569,6 +1809,9 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
         memcpy(r->front_buffer[y], row, r->width);
     }
 
+    free(cached_hl);
+    free(cached_line);
+
     /* ── Render blame overlay ─────────────────────────────────*/
     blame_render(r, cy);
 
@@ -1590,17 +1833,24 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
     }
 
     /* ── Render peer cursor ───────────────────────────────────*/
-    if (r->collab_active) {
-        int peer_y = r->collab_peer_cursor_line - r->scroll_row;
-        if (peer_y >= 0 && peer_y < text_rows) {
-            int gutter_w = ui->slots[SLOT_GUTTER].visible ? ui->slots[SLOT_GUTTER].width : GUTTER_WIDTH;
-            int text_cols = r->width - gutter_w - 1;
-            int peer_x = line_display_col(b, r->collab_peer_cursor_line,
-                                         r->collab_peer_cursor_col) - r->scroll_col;
-            if (peer_x >= 0 && peer_x <= text_cols) {
-                int p_screen_row = peer_y + 1 + row_offset;
-                int p_screen_col = peer_x + gutter_w + 1 + 1;
-                
+    if (r->collab_active && r->collab_peer_cursor_known &&
+        r->collab_peer_cursor_line >= 0 &&
+        (size_t)r->collab_peer_cursor_line < buffer_line_count(b)) {
+        /* The peer's column is a byte offset into a line that may have
+           changed since: clamp it and step back to a character start. */
+        char *pline = buffer_get_line(b, r->collab_peer_cursor_line);
+        if (pline) {
+            size_t plen = strlen(pline);
+            size_t pc = r->collab_peer_cursor_col < 0 ? 0 : (size_t)r->collab_peer_cursor_col;
+            if (pc > plen) pc = plen;
+            while (pc > 0 && ((unsigned char)pline[pc] & 0xC0) == 0x80) pc--;
+            r->collab_peer_cursor_col = (int)pc;
+            free(pline);
+        }
+        int p_screen_row = 0, p_screen_col = 0;
+        if (render_pos_to_screen(r, b, r->collab_peer_cursor_line, r->collab_peer_cursor_col,
+                                 &p_screen_row, &p_screen_col)) {
+            {
                 char glyph[5] = " ";
                 size_t glyph_len = 1;
                 char *line = buffer_get_line(b, r->collab_peer_cursor_line);
@@ -1620,17 +1870,25 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                     }
                     free(line);
                 }
-                
+                /* a tab or line end shows as a block */
+                if (glyph[0] == '\t' || glyph[0] == '\0') { glyph[0] = ' '; glyph[1] = '\0'; glyph_len = 1; }
+
                 char cbuf[256];
                 int clen;
-                if (r->theme) {
+                if (r->collab_peer_has_color) {
+                    const unsigned char *c = r->collab_peer_rgb;
+                    unsigned luma = (299u * c[0] + 587u * c[1] + 114u * c[2]) / 1000u;
+                    unsigned fg = luma > 140 ? 0 : 255;
                     clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[48;2;%u;%u;%um\x1b[38;2;%u;%u;%um",
-                                    p_screen_row, p_screen_col + r->viewport_col,
+                                    p_screen_row, p_screen_col, c[0], c[1], c[2], fg, fg, fg);
+                } else if (r->theme) {
+                    clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[48;2;%u;%u;%um\x1b[38;2;%u;%u;%um",
+                                    p_screen_row, p_screen_col,
                                     r->theme->accent.r, r->theme->accent.g, r->theme->accent.b,
                                     r->theme->bg.r, r->theme->bg.g, r->theme->bg.b);
                 } else {
                     clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[43m",
-                                    p_screen_row, p_screen_col + r->viewport_col);
+                                    p_screen_row, p_screen_col);
                 }
                 if (clen > 0) {
                     (void)write(STDOUT_FILENO, cbuf, clen);
@@ -1643,14 +1901,9 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
 
     /* ── Render extra cursors ─────────────────────────────────*/
     for (int i = 0; i < r->extra_cursor_count; i++) {
-        int e_y = r->extra_cy[i] - r->scroll_row;
-        if (e_y >= 0 && e_y < text_rows) {
-            int gutter_w = ui->slots[SLOT_GUTTER].visible ? ui->slots[SLOT_GUTTER].width : GUTTER_WIDTH;
-            int text_cols = r->width - gutter_w - 1;
-            int e_x = line_display_col(b, r->extra_cy[i], r->extra_cx[i]) - r->scroll_col;
-            if (e_x >= 0 && e_x <= text_cols) {
-                int screen_row = e_y + 1 + row_offset;
-                int screen_col = e_x + gutter_w + 1 + 1;
+        int screen_row = 0, screen_col = 0;
+        if (render_pos_to_screen(r, b, r->extra_cy[i], r->extra_cx[i], &screen_row, &screen_col)) {
+            {
                 
                 char glyph[5] = " ";
                 size_t glyph_len = 1;
@@ -1675,11 +1928,11 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                 int clen;
                 if (r->theme) {
                     clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[38;2;%u;%u;%um\x1b[4m",
-                                    screen_row, screen_col + r->viewport_col,
+                                    screen_row, screen_col,
                                     r->theme->accent.r, r->theme->accent.g, r->theme->accent.b);
                 } else {
                     clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[33m\x1b[4m",
-                                    screen_row, screen_col + r->viewport_col);
+                                    screen_row, screen_col);
                 }
                 if (clen > 0) {
                     (void)write(STDOUT_FILENO, cbuf, clen);
@@ -1691,19 +1944,123 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
     }
 
     /* ── Place cursor ────────────────────────────────────────*/
-    int screen_row = cy - r->scroll_row + 1 + row_offset;
-    int final_gutter_w = ui->slots[SLOT_GUTTER].visible ? ui->slots[SLOT_GUTTER].width : GUTTER_WIDTH;
-    char *cursor_line = buffer_get_line(b, cy);
-    int visual_cx = cursor_line
-        ? (int)utf8_display_col(cursor_line, strlen(cursor_line), (size_t)cx)
-        : cx;
-    free(cursor_line);
-    int screen_col = visual_cx - r->scroll_col + final_gutter_w + 1 + 1; /* +1 for diag col */
-    
+    int screen_row = 0, screen_col = 0;
     char cbuf[128];
-    int clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH" ESC_SHOW_CURSOR,
-                        screen_row, screen_col + r->viewport_col);
+    int clen;
+    if (render_pos_to_screen(r, b, cy, cx, &screen_row, &screen_col))
+        clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH" ESC_SHOW_CURSOR, screen_row, screen_col);
+    else
+        clen = 0; /* cursor scrolled out of the pane (e.g. split's other view) */
     if (clen > 0) {
         (void)write(STDOUT_FILENO, cbuf, clen);
     }
+}
+
+
+/* ══════════════════════════════════════════════════════════════
+   Buffer <-> screen mapping (wrap and viewport aware)
+   ══════════════════════════════════════════════════════════════ */
+
+bool render_prepare_view(RenderState *r, Buffer *b, UIRegistry *ui, int cx, int cy) {
+    int text_rows = r->height - 1;
+    bool reserve_ok = r->bottom_reserved > 0 && text_rows - r->bottom_reserved >= 3;
+    if (reserve_ok)
+        text_rows -= r->bottom_reserved;
+    if (text_rows < 0) text_rows = 0;
+    adjust_scroll(r, b, ui, cx, cy, text_rows);
+    build_row_map(r, b, text_rows, text_columns(r, ui));
+    r->text_rows_last = text_rows;
+    r->text_cols_last = text_columns(r, ui);
+    r->gutter_w_last = gutter_width(r, ui);
+    return reserve_ok;
+}
+
+int render_text_rows(const RenderState *r) { return r->text_rows_last; }
+
+bool render_pos_to_screen(const RenderState *r, Buffer *b, int line, int byte_col,
+                          int *srow, int *scol) {
+    int cols = r->text_cols_last > 0 ? r->text_cols_last : 1;
+    int row = -1, col = 0;
+    if (r->soft_wrap && r->row_line) {
+        char *t = buffer_get_line(b, line);
+        int seg = 0;
+        if (t) {
+            wrap_locate(t, strlen(t), cols, byte_col < 0 ? 0 : (size_t)byte_col, &seg, &col);
+            free(t);
+        }
+        for (int y = 0; y < r->text_rows_last; y++) {
+            if (r->row_line[y] == line && r->row_seg[y] == seg) { row = y; break; }
+        }
+        if (row < 0) return false;
+    } else {
+        row = line - r->scroll_row;
+        if (row < 0 || row >= r->text_rows_last) return false;
+        col = line_display_col(b, line, byte_col) - r->scroll_col;
+        if (col < 0 || col > cols) return false;
+    }
+    *srow = r->viewport_row + row + 1;
+    *scol = r->viewport_col + r->gutter_w_last + 1 + col + 1;
+    return true;
+}
+
+bool render_screen_to_pos(const RenderState *r, Buffer *b, int srow, int scol,
+                          int *line, int *byte_col) {
+    int y = srow - 1 - r->viewport_row;
+    if (y < 0 || y >= r->text_rows_last || !r->row_line) return false;
+    int x = scol - 1 - r->viewport_col - r->gutter_w_last - 1;
+    if (x < 0) x = 0;
+    int total = (int)buffer_line_count(b);
+    int l = r->row_line[y];
+    if (total <= 0) return false;
+    if (l >= total) {
+        l = total - 1;
+        x = 1 << 20; /* past the end: end of the last line */
+    }
+    char *t = buffer_get_line(b, l);
+    if (!t) return false;
+    size_t len = strlen(t);
+    size_t at;
+    if (r->soft_wrap) {
+        int seg = r->row_line[y] == l ? r->row_seg[y] : 1 << 20;
+        at = wrap_byte_at(t, len, r->text_cols_last > 0 ? r->text_cols_last : 1, seg, x);
+    } else {
+        at = utf8_byte_col(t, len, (size_t)(x + r->scroll_col));
+    }
+    free(t);
+    *line = l;
+    *byte_col = (int)at;
+    return true;
+}
+
+bool render_visual_move(const RenderState *r, Buffer *b, int *line, int *byte_col,
+                        int delta, int *goal_col) {
+    if (!r->soft_wrap) return false;
+    int cols = r->text_cols_last > 0 ? r->text_cols_last : 1;
+    int total = (int)buffer_line_count(b);
+    char *t = buffer_get_line(b, *line);
+    if (!t) return false;
+    int seg = 0, col = 0;
+    wrap_locate(t, strlen(t), cols, (size_t)(*byte_col < 0 ? 0 : *byte_col), &seg, &col);
+    if (*goal_col < 0) *goal_col = col;
+    int l = *line;
+    int rows = wrap_line(t, strlen(t), cols, NULL, 0);
+    free(t);
+    while (delta > 0) {
+        if (seg + 1 < rows) seg++;
+        else if (l + 1 < total) { l++; seg = 0; rows = line_rows(r, b, l, cols); }
+        else break;
+        delta--;
+    }
+    while (delta < 0) {
+        if (seg > 0) seg--;
+        else if (l > 0) { l--; rows = line_rows(r, b, l, cols); seg = rows - 1; }
+        else break;
+        delta++;
+    }
+    t = buffer_get_line(b, l);
+    if (!t) return false;
+    *byte_col = (int)wrap_byte_at(t, strlen(t), cols, seg, *goal_col);
+    free(t);
+    *line = l;
+    return true;
 }

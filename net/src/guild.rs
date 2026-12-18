@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Represents a peer on the network
 #[derive(Debug, Clone)]
@@ -9,6 +9,9 @@ pub struct GuildPeer {
     pub addr: String,
     pub last_seen: SystemTime,
     pub current_file: String,
+    /// Heard from (an authenticated message) within the expiry window
+    pub online: bool,
+    pub last_heard: SystemTime,
 }
 
 /// Chat message
@@ -67,8 +70,14 @@ impl GuildState {
 
     /// Load configuration from profile.toml
     pub fn load_config(&mut self) {
-        if let Ok(home) = std::env::var("HOME") {
-            let path = format!("{}/.config/forge/profile.toml", home);
+        // Same config directory as the control socket: $XDG_CONFIG_HOME/forge
+        // when it is absolute, else ~/.config/forge.
+        let dir = match std::env::var("XDG_CONFIG_HOME") {
+            Ok(x) if x.starts_with('/') => Some(format!("{x}/forge")),
+            _ => std::env::var("HOME").ok().map(|h| format!("{h}/.config/forge")),
+        };
+        if let Some(dir) = dir {
+            let path = format!("{dir}/profile.toml");
             if let Ok(content) = std::fs::read_to_string(&path) {
                 for line in content.lines() {
                     let line = line.trim();
@@ -82,6 +91,10 @@ impl GuildState {
                             "handle" => self.my_handle = val.to_string(),
                             "guild" | "name" => self.guild_name = val.to_string(),
                             "color" => self.my_color = val.to_string(),
+                            "port" => match val.parse::<u16>() {
+                                Ok(p) if p > 0 => self.port = p,
+                                _ => eprintln!("forge-net: ignoring invalid port '{val}'"),
+                            },
                             _ => {}
                         }
                     }
@@ -123,6 +136,8 @@ impl GuildState {
             addr,
             last_seen: SystemTime::now(),
             current_file,
+            online: false,
+            last_heard: SystemTime::UNIX_EPOCH,
         };
         self.add_peer(peer);
     }
@@ -136,26 +151,60 @@ impl GuildState {
     }
 
     pub fn add_chat_message(&mut self, from: String, text: String) {
+        self.push_chat(from, text, false);
+    }
+
+    pub fn add_dm(&mut self, from: String, text: String) {
+        self.push_chat(from, text, true);
+    }
+
+    fn push_chat(&mut self, from: String, text: String, is_dm: bool) {
         self.chat_history.push(ChatMessage {
             from,
             text,
             timestamp: SystemTime::now(),
-            is_dm: false,
+            is_dm,
         });
-
-        // Keep only last 1000 messages
+        // Keep only the last 1000 messages
         if self.chat_history.len() > 1000 {
             self.chat_history.drain(0..self.chat_history.len() - 1000);
         }
     }
 
-    pub fn add_dm(&mut self, from: String, text: String) {
-        self.chat_history.push(ChatMessage {
-            from,
-            text,
-            timestamp: SystemTime::now(),
-            is_dm: true,
-        });
+    /// The last `n` chat messages and DMs, oldest first.
+    pub fn recent_chat(&self, n: usize) -> &[ChatMessage] {
+        let start = self.chat_history.len().saturating_sub(n);
+        &self.chat_history[start..]
+    }
+
+    /// Record an authenticated message from a known peer. Returns true when
+    /// the peer was not online before (so the editor can say it came online).
+    pub fn mark_heard(&mut self, handle: &str) -> bool {
+        match self.peers.iter_mut().find(|p| p.handle == handle) {
+            Some(peer) => {
+                peer.last_heard = SystemTime::now();
+                peer.last_seen = peer.last_heard;
+                let was_online = peer.online;
+                peer.online = true;
+                !was_online
+            }
+            None => false,
+        }
+    }
+
+    /// Mark online peers not heard from within `after` as offline and return
+    /// their handles.
+    pub fn expire(&mut self, after: Duration) -> Vec<String> {
+        let now = SystemTime::now();
+        let mut gone = Vec::new();
+        for peer in self.peers.iter_mut().filter(|p| p.online) {
+            let silent = now.duration_since(peer.last_heard).unwrap_or_default();
+            if silent > after {
+                peer.online = false;
+                gone.push(peer.handle.clone());
+            }
+        }
+        gone
     }
 
     pub fn add_ping(&mut self, from: String, file: String, line: i32, context: String) {
@@ -199,6 +248,39 @@ impl GuildState {
     }
 
     pub fn online_peers(&self) -> Vec<&GuildPeer> {
-        self.peers.iter().collect()
+        self.peers.iter().filter(|p| p.online).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peers_come_online_and_expire() {
+        let mut gs = GuildState::new();
+        gs.add_or_update_peer("ann".into(), "g".into(), "1.2.3.4:9876".into(), String::new());
+        assert!(gs.online_peers().is_empty(), "discovery alone is not online");
+        assert!(gs.mark_heard("ann"), "first message brings the peer online");
+        assert!(!gs.mark_heard("ann"), "later messages do not repeat it");
+        assert!(!gs.mark_heard("nobody"));
+        assert!(gs.expire(Duration::from_secs(60)).is_empty());
+        gs.peers[0].last_heard = SystemTime::now() - Duration::from_secs(120);
+        assert_eq!(gs.expire(Duration::from_secs(60)), vec!["ann".to_string()]);
+        assert!(gs.expire(Duration::from_secs(60)).is_empty(), "reported once");
+        assert!(gs.mark_heard("ann"), "back online");
+    }
+
+    #[test]
+    fn chat_history_is_capped_and_recent_is_oldest_first() {
+        let mut gs = GuildState::new();
+        for i in 0..1005 {
+            gs.add_chat_message("ann".into(), format!("m{i}"));
+        }
+        gs.add_dm("bob".into(), "secret".into());
+        assert_eq!(gs.chat_history.len(), 1000);
+        let recent = gs.recent_chat(2);
+        assert_eq!(recent[0].text, "m1004");
+        assert!(recent[1].is_dm && recent[1].text == "secret");
     }
 }

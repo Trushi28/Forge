@@ -651,19 +651,36 @@ size_t buffer_get_offset(Buffer *b, int cx, int cy) {
    directory is not writable.
    ══════════════════════════════════════════════════════════════ */
 
+typedef struct { Buffer *b; FILE *f; bool crlf; } PieceWriter;
+
 static int write_cb(PieceNode *n, void *c) {
-    struct { Buffer *b; FILE *f; } *w = c;
+    PieceWriter *w = c;
     if (n->buf_len == 0) return 0;
-    return fwrite(piece_src(w->b, n) + n->buf_start, 1, n->buf_len, w->f)
-               == n->buf_len ? 0 : 1;
+    const char *src = piece_src(w->b, n) + n->buf_start;
+    if (!w->crlf)
+        return fwrite(src, 1, n->buf_len, w->f) == n->buf_len ? 0 : 1;
+    /* Expand LF to CRLF while writing. */
+    size_t start = 0;
+    for (size_t i = 0; i < n->buf_len; i++) {
+        if (src[i] != '\n') continue;
+        if (fwrite(src + start, 1, i - start, w->f) != i - start) return 1;
+        if (fwrite("\r\n", 1, 2, w->f) != 2) return 1;
+        start = i + 1;
+    }
+    size_t rest = n->buf_len - start;
+    return fwrite(src + start, 1, rest, w->f) == rest ? 0 : 1;
 }
 
-static int write_pieces(Buffer *b, FILE *f) {
-    struct { Buffer *b; FILE *f; } w = { b, f };
+static int write_pieces(Buffer *b, FILE *f, bool crlf) {
+    PieceWriter w = { b, f, crlf };
     return for_each_piece(b, write_cb, &w);
 }
 
 int buffer_save(Buffer *b, const char *path) {
+    return buffer_save_ex(b, path, false);
+}
+
+int buffer_save_ex(Buffer *b, const char *path, bool crlf) {
     if (!b || !path || !path[0]) return -1;
     char real[PATH_MAX];
     const char *target = realpath(path, real) ? real : path;
@@ -681,12 +698,18 @@ int buffer_save(Buffer *b, const char *path) {
         return -1;
     }
 
-    int bad = write_pieces(b, f);
+    int bad = write_pieces(b, f, crlf);
     if (fflush(f) != 0) bad = 1;
     if (fsync(fileno(f)) != 0) bad = 1;
     struct stat st;
-    if (stat(target, &st) == 0 && fchmod(fileno(f), st.st_mode & 07777) != 0)
-        bad = 1;
+    if (stat(target, &st) == 0) {
+        if (fchmod(fileno(f), st.st_mode & 07777) != 0) bad = 1;
+    } else {
+        /* New file: mkstemp() creates 0600; honour the umask like open(2). */
+        mode_t mask = umask(0);
+        umask(mask);
+        if (fchmod(fileno(f), 0666 & ~mask) != 0) bad = 1;
+    }
     if (fclose(f) != 0) bad = 1;
 
     if (!bad && rename(tmp, target) == 0) {

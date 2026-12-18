@@ -223,12 +223,26 @@ bool utf8_is_word_at(const char *s, size_t len, size_t offset) {
 #endif
 }
 
+static int g_tab_width = 4;
+
+void utf8_set_tab_width(int width) {
+  g_tab_width = width >= 1 && width <= 16 ? width : 4;
+}
+
+int utf8_tab_width(void) { return g_tab_width; }
+
+int utf8_cell_width_at(const char *s, size_t len, size_t offset, size_t col) {
+  if (!s || offset >= len) return 0;
+  if (s[offset] == '\t') return g_tab_width - (int)(col % (size_t)g_tab_width);
+  return utf8_grapheme_width(s, len, offset);
+}
+
 size_t utf8_display_width(const char *s, size_t len) {
   size_t cells = 0;
   for (size_t i = 0; i < len;) {
     size_t next = utf8_grapheme_next(s, len, i);
     if (next <= i) break;
-    int width = utf8_grapheme_width(s, len, i);
+    int width = utf8_cell_width_at(s, len, i, cells);
     if (width > 0) cells += (size_t)width;
     i = next;
   }
@@ -241,7 +255,7 @@ size_t utf8_display_col(const char *s, size_t len, size_t byte_offset) {
   for (size_t i = 0; i < byte_offset;) {
     size_t next = utf8_grapheme_next(s, len, i);
     if (next <= i || next > byte_offset) break;
-    int width = utf8_grapheme_width(s, len, i);
+    int width = utf8_cell_width_at(s, len, i, cells);
     if (width > 0) cells += (size_t)width;
     i = next;
   }
@@ -253,7 +267,7 @@ size_t utf8_byte_col(const char *s, size_t len, size_t display_col) {
   for (size_t i = 0; i < len;) {
     size_t next = utf8_grapheme_next(s, len, i);
     if (next <= i) break;
-    int width = utf8_grapheme_width(s, len, i);
+    int width = utf8_cell_width_at(s, len, i, cells);
     if (width > 0 && cells + (size_t)width > display_col) return i;
     if (width > 0) cells += (size_t)width;
     i = next;

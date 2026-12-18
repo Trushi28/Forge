@@ -60,6 +60,17 @@ SRCS = $(SRCDIR)/arena.c      \
        $(SRCDIR)/forgescript.c \
        $(SRCDIR)/ipc.c        \
        $(SRCDIR)/globals.c    \
+       $(SRCDIR)/prompt.c     \
+       $(SRCDIR)/recovery.c   \
+       $(SRCDIR)/lang.c       \
+       $(SRCDIR)/textops.c    \
+       $(SRCDIR)/findbar.c    \
+       $(SRCDIR)/loclist.c    \
+       $(SRCDIR)/macro.c      \
+       $(SRCDIR)/wrap.c       \
+       $(SRCDIR)/layout.c     \
+       $(SRCDIR)/explorer.c   \
+       $(SRCDIR)/lspedit.c    \
        $(SRCDIR)/main.c
 
 OBJS = $(patsubst $(SRCDIR)/%.c,$(BUILDDIR)/%.o,$(SRCS))
@@ -96,10 +107,12 @@ net:
 	cd net && cargo build
 
 # ── Plugins ───────────────────────────────────────────────────
+# Bundled worker plugins; copy the .forge-plugin files into
+# ~/.config/forge/plugins/ (or use ./forge plugin build <file.c>).
 plugins: $(BUILDDIR)
-	$(CC) -shared -fPIC -o $(BUILDDIR)/autopairs.so plugins/autopairs.c
-	$(CC) -shared -fPIC -o $(BUILDDIR)/indent.so plugins/indent.c
-	$(CC) -shared -fPIC -o $(BUILDDIR)/statusbar.so plugins/statusbar.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -o $(BUILDDIR)/autopairs.forge-plugin plugins/autopairs.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -o $(BUILDDIR)/statusbar.forge-plugin plugins/statusbar.c
+	$(CC) -std=c11 -O2 -Wall -Wextra -o $(BUILDDIR)/hello_worker.forge-plugin plugins/hello_worker.c
 
 # ── Test suite ────────────────────────────────────────────────
 test: $(BUILDDIR) $(TEST_OBJS)
@@ -122,6 +135,10 @@ fuzz: $(BUILDDIR)
 	$(CC) $(SAN) -o $(BUILDDIR)/palette_test $(TESTDIR)/test_palette_render.c \
 	    $(SRCDIR)/palette.c $(SRCDIR)/theme.c
 	$(BUILDDIR)/palette_test
+	$(CC) $(SAN) $(filter -D% -I%,$(CFLAGS)) -o $(BUILDDIR)/test_forge_san \
+	    $(TESTDIR)/test_main.c $(filter-out $(SRCDIR)/main.c,$(SRCS)) \
+	    $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl
+	ASAN_OPTIONS=detect_leaks=1 $(BUILDDIR)/test_forge_san
 
 # ── libgit2 integration test (skips itself when libgit2 is off)
 gittest: $(BUILDDIR)
