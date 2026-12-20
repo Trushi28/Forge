@@ -21,7 +21,7 @@ static char *get_file_line(const char *path, int line_idx) {
   /* 1. Check if already open in a buffer */
   for (int i = 0; i < E.buffer_count; i++) {
     if (E.buffers[i].filepath[0]) {
-      char abs_existing[1024];
+      char abs_existing[PATH_MAX];
       if (realpath(E.buffers[i].filepath, abs_existing) && strcmp(abs_existing, path) == 0) {
         return buffer_get_line(E.buffers[i].buf, line_idx);
       }
@@ -70,7 +70,7 @@ void render_references_panel(Rect rc) {
   char git_workspace[1024] = {0};
   bool has_git_workspace = false;
   if (E.filepath) {
-    char abs_path[1024];
+    char abs_path[PATH_MAX];
     if (realpath(E.filepath, abs_path)) {
       char dir[1024];
       strcpy(dir, abs_path);

@@ -514,7 +514,7 @@ static void close_active_buffer_now(void);
 void open_file_at_path(const char *path) {
   if (!path || !path[0]) return;
 
-  char abs_target[1024];
+  char abs_target[PATH_MAX];
   if (!realpath(path, abs_target)) {
     strncpy(abs_target, path, sizeof(abs_target) - 1);
     abs_target[sizeof(abs_target) - 1] = '\0';
@@ -524,7 +524,7 @@ void open_file_at_path(const char *path) {
   int found_idx = -1;
   for (int i = 0; i < E.buffer_count; i++) {
     if (!E.buffers[i].filepath[0]) continue;
-    char abs_existing[1024];
+    char abs_existing[PATH_MAX];
     if (!realpath(E.buffers[i].filepath, abs_existing)) {
       strncpy(abs_existing, E.buffers[i].filepath, sizeof(abs_existing) - 1);
       abs_existing[sizeof(abs_existing) - 1] = '\0';
@@ -3000,7 +3000,7 @@ static bool save_active_as(const char *path) {
     activate_lsp_for_active_buffer();
     return false;
   }
-  char real[1024];
+  char real[PATH_MAX];
   if (realpath(path, real))
     snprintf(be->filepath, sizeof(be->filepath), "%s", real);
   E.filepath = be->filepath;
@@ -6051,7 +6051,7 @@ int main(int argc, char **argv) {
     CliFile *cf = &cli_files[cli_count];
     cli_split_position(a, cli_paths[cli_count], sizeof(cli_paths[0]), &cf->line, &cf->col);
     if (pending_line) { cf->line = pending_line; cf->col = 0; pending_line = 0; }
-    char resolved[1024];
+    char resolved[PATH_MAX];
     if (realpath(cli_paths[cli_count], resolved))
       snprintf(cli_paths[cli_count], sizeof(cli_paths[0]), "%s", resolved);
     else if (cli_paths[cli_count][0] != '/') {
