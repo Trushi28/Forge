@@ -12,7 +12,12 @@ This file records a source-level review of Forge's current security boundaries. 
 - Only a session's own peer can edit it: an edit naming another peer's session is dropped, and only well-formed CRDT operations reach the editor (raw edit text used to be passed through for sessions the daemon did not know).
 - Text that comes from the network (chat, DMs, handles, file names, collaboration requests) has control characters, including escape sequences, replaced before it reaches the terminal. Cursor colors are forwarded only as `#rrggbb`.
 - Peers are shown online only after an authenticated message; discovery alone does not count. Heartbeats go to known peers and trusted contacts every 30 s, and a peer silent for 100 s is marked offline and its sessions end.
-- Protocol version 3 is incompatible with older peers; update both sides together.
+- Protocol version 4 is incompatible with older peers; update everyone together.
+- Co-editing is a host-relay star. A guest accepts session traffic only from the host, and the host only from the people it invited (a stranger, or a guest posing as the host, is ignored). A message about a session you are not part of is dropped.
+- The host decides who wrote what. It assigns every guest a distinct agent id, never reuses one, and stamps relayed edits and cursors with the author's name. A guest cannot claim another person's name: an `origin` or cursor owner sent by a guest is ignored, and only the host's is believed.
+- The host checks each guest's edits: characters may only be created under that guest's own id, the logical clock may not jump far ahead, and the document may not grow past its limit. A guest that breaks these rules is removed.
+- Session messages are numbered per direction and reordered; a duplicate or old number is ignored and a gap that stays open for 15 s removes that person. Buffered messages are capped by count and by size. Only the host may send a snapshot or the list of people, which are size-capped (a guest's are refused).
+- The link between the editor and its own daemon is trusted (a local socket in the user's config directory), but it is bounded too: a message over 1 MiB is refused, and an editor whose edits go unanswered for 8 s ends the session instead of waiting forever.
 
 ## Plugins and local commands
 

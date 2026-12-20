@@ -1,11 +1,14 @@
 //! CRDT engine — conflict-free replicated data type for collaborative editing
 //!
-//! This provides a basic sequence CRDT for real-time collaborative text editing.
-//! Each character has a unique ID (agent, seq), and operations can be applied
-//! in any order while guaranteeing convergence.
+//! A sequence CRDT (RGA) for collaborative text editing.
 //!
-//! This is a simplified CRDT suitable for the MVP. For production use,
-//! consider integrating diamond-types for better performance.
+//! Each character has a unique id (agent, seq). `seq` is a Lamport clock: a new
+//! character always gets a number higher than any it has seen, so a character
+//! sorts after everything it was typed in response to. Siblings (characters
+//! typed after the same neighbour) are ordered newest first, ties broken by
+//! agent. Operations commute as long as each arrives after the ones it
+//! depends on (the session delivers in causal order); applying one twice is
+//! harmless. `tests/crdt_converge.rs` fuzzes this with several agents.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -27,8 +30,13 @@ pub struct CrdtChar {
     pub parent: Option<CharId>,
 }
 
+/// Newer characters sort before older siblings: compare (seq, agent).
+fn newer(a: &CharId, b: &CharId) -> bool {
+    (a.seq, a.agent) > (b.seq, b.agent)
+}
+
 /// An operation that can be sent over the network
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op_type")]
 pub enum CrdtOp {
     #[serde(rename = "insert")]
@@ -36,17 +44,27 @@ pub enum CrdtOp {
         id: CharId,
         value: char,
         parent: Option<CharId>,
-        #[serde(default)]
-        before: Option<CharId>,
     },
     #[serde(rename = "delete")]
     Delete { id: CharId },
+}
+
+/// A run of characters with consecutive ids (agent, seq), (agent, seq+1), ...
+/// all live or all deleted. See `CollabDoc::snapshot_runs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapRun {
+    pub agent: u32,
+    pub seq: u32,
+    #[serde(default)]
+    pub deleted: bool,
+    pub text: String,
 }
 
 /// A collaborative document backed by a sequence CRDT
 pub struct CollabDoc {
     chars: Vec<CrdtChar>,
     agent: u32,
+    /// Lamport clock: the highest `seq` seen or generated
     seq_counter: u32,
     /// Map from CharId to index in chars array for fast lookup
     id_index: HashMap<CharId, usize>,
@@ -67,10 +85,9 @@ impl CollabDoc {
     pub fn from_text(agent: u32, text: &str) -> Self {
         let mut doc = Self::new(agent);
         let mut parent: Option<CharId> = None;
-        let mut initial_seq = 0;
 
-        for ch in text.chars() {
-            initial_seq += 1;
+        for (i, ch) in text.chars().enumerate() {
+            let initial_seq = i as u32 + 1;
             let id = CharId {
                 agent: 0,
                 seq: initial_seq,
@@ -85,6 +102,7 @@ impl CollabDoc {
             doc.chars.push(crdt_char);
             doc.id_index.insert(id, idx);
             parent = Some(id);
+            doc.seq_counter = initial_seq;
         }
 
         doc
@@ -92,7 +110,7 @@ impl CollabDoc {
 
     /// Get the next unique ID for this agent
     fn next_id(&mut self) -> CharId {
-        self.seq_counter += 1;
+        self.seq_counter = self.seq_counter.saturating_add(1); // above anything seen so far
         CharId {
             agent: self.agent,
             seq: self.seq_counter,
@@ -101,14 +119,13 @@ impl CollabDoc {
 
     /// Insert a character at a logical position. Returns the operation to broadcast.
     pub fn insert(&mut self, pos: usize, value: char) -> CrdtOp {
-        let (parent, before) = self.neighbor_ids(pos);
+        let parent = self.parent_for(pos);
 
         let id = self.next_id();
         let op = CrdtOp::Insert {
             id,
             value,
             parent,
-            before,
         };
 
         self.apply_op(&op);
@@ -140,16 +157,19 @@ impl CollabDoc {
     /// Apply a remote operation (or our own, idempotently)
     pub fn apply_op(&mut self, op: &CrdtOp) {
         match op {
-            CrdtOp::Insert {
-                id,
-                value,
-                parent,
-                before,
-            } => {
+            CrdtOp::Insert { id, value, parent } => {
                 // Check if already applied
                 if self.id_index.contains_key(id) {
                     return;
                 }
+                // The parent must be here already (causal delivery). If it is
+                // not, the operation is dropped rather than misplaced.
+                if let Some(p) = parent {
+                    if !self.id_index.contains_key(p) {
+                        return;
+                    }
+                }
+                self.seq_counter = self.seq_counter.max(id.seq);
 
                 let crdt_char = CrdtChar {
                     id: *id,
@@ -159,7 +179,7 @@ impl CollabDoc {
                 };
 
                 // Find insertion position
-                let insert_idx = self.find_insert_idx(id, parent, before);
+                let insert_idx = self.find_insert_idx(id, parent);
 
                 // Incremental index update: bump indices >= insert_idx by 1
                 for idx_val in self.id_index.values_mut() {
@@ -180,52 +200,123 @@ impl CollabDoc {
         }
     }
 
-    fn neighbor_ids(&self, pos: usize) -> (Option<CharId>, Option<CharId>) {
-        let mut visible_pos = 0;
-        let mut parent = None;
-        let mut before = None;
-
+    /// The character a new one at visible position `pos` goes after.
+    fn parent_for(&self, pos: usize) -> Option<CharId> {
+        if pos == 0 {
+            return None;
+        }
+        let mut seen = 0;
         for c in &self.chars {
             if c.deleted {
                 continue;
             }
-
-            if visible_pos == pos {
-                before = Some(c.id);
-                break;
+            seen += 1;
+            if seen == pos {
+                return Some(c.id);
             }
-
-            parent = Some(c.id);
-            visible_pos += 1;
         }
-
-        (parent, before)
+        // past the end: after the last visible character
+        self.chars.iter().rev().find(|c| !c.deleted).map(|c| c.id)
     }
 
-    fn find_insert_idx(
-        &self,
-        id: &CharId,
-        parent: &Option<CharId>,
-        before: &Option<CharId>,
-    ) -> usize {
-        let lower_bound = parent
-            .and_then(|parent_id| self.id_index.get(&parent_id).copied().map(|idx| idx + 1))
+    /// RGA integration: right after the parent, skipping over every character
+    /// that is newer than the one being placed (its newer siblings and their
+    /// descendants all are).
+    fn find_insert_idx(&self, id: &CharId, parent: &Option<CharId>) -> usize {
+        let mut idx = parent
+            .and_then(|p| self.id_index.get(&p).copied())
+            .map(|i| i + 1)
             .unwrap_or(0);
-        let upper_bound = before
-            .and_then(|before_id| self.id_index.get(&before_id).copied())
-            .unwrap_or(self.chars.len());
-
-        let mut idx = lower_bound.min(self.chars.len());
-        let end = upper_bound.min(self.chars.len());
-        while idx < end {
-            let candidate = self.chars[idx].id;
-            if candidate.agent > id.agent || (candidate.agent == id.agent && candidate.seq > id.seq)
-            {
-                break;
-            }
+        while idx < self.chars.len() && newer(&self.chars[idx].id, id) {
             idx += 1;
         }
         idx
+    }
+
+    /// Apply `op` and describe what changed for an editor that counts UTF-8
+    /// bytes: (byte offset, is_insert, byte length). An op that changes nothing
+    /// (a duplicate, or a delete of something already gone) reports length 0.
+    /// Unlike diffing the whole text before and after, this allocates nothing.
+    pub fn apply_describe(&mut self, op: &CrdtOp) -> (usize, bool, usize) {
+        match op {
+            CrdtOp::Insert { id, value, .. } => {
+                if self.id_index.contains_key(id) {
+                    return (self.visible_bytes_before(self.id_index[id]), true, 0);
+                }
+                self.apply_op(op);
+                let idx = self.id_index[id];
+                (self.visible_bytes_before(idx), true, value.len_utf8())
+            }
+            CrdtOp::Delete { id } => match self.id_index.get(id).copied() {
+                Some(idx) if !self.chars[idx].deleted => {
+                    let pos = self.visible_bytes_before(idx);
+                    let len = self.chars[idx].value.len_utf8();
+                    self.chars[idx].deleted = true;
+                    (pos, false, len)
+                }
+                Some(idx) => (self.visible_bytes_before(idx), false, 0),
+                None => (0, false, 0),
+            },
+        }
+    }
+
+    fn visible_bytes_before(&self, idx: usize) -> usize {
+        self.chars[..idx.min(self.chars.len())]
+            .iter()
+            .filter(|c| !c.deleted)
+            .map(|c| c.value.len_utf8())
+            .sum()
+    }
+
+    /// The whole document, tombstones included, as runs of consecutive ids.
+    /// A late joiner starts from this: the text alone cannot be used, because
+    /// later edits refer to the ids of characters (including deleted ones).
+    pub fn snapshot_runs(&self) -> Vec<SnapRun> {
+        let mut runs: Vec<SnapRun> = Vec::new();
+        for c in &self.chars {
+            if let Some(last) = runs.last_mut() {
+                let next_seq = last.seq as u64 + last.text.chars().count() as u64;
+                if last.agent == c.id.agent && next_seq == c.id.seq as u64 && last.deleted == c.deleted {
+                    last.text.push(c.value);
+                    continue;
+                }
+            }
+            runs.push(SnapRun {
+                agent: c.id.agent,
+                seq: c.id.seq,
+                deleted: c.deleted,
+                text: c.value.to_string(),
+            });
+        }
+        runs
+    }
+
+    /// Rebuild a document from `snapshot_runs`, for a participant whose own
+    /// agent id has never been used in this document.
+    pub fn from_snapshot(agent: u32, runs: &[SnapRun], max_chars: usize) -> Result<Self, String> {
+        let mut doc = Self::new(agent);
+        let mut total = 0usize;
+        for run in runs {
+            for (i, ch) in run.text.chars().enumerate() {
+                total += 1;
+                if total > max_chars {
+                    return Err("document is too large".into());
+                }
+                let seq = run
+                    .seq
+                    .checked_add(i as u32)
+                    .ok_or_else(|| "snapshot id overflow".to_string())?;
+                let id = CharId { agent: run.agent, seq };
+                if doc.id_index.contains_key(&id) {
+                    return Err("snapshot repeats a character id".into());
+                }
+                let parent = doc.chars.last().map(|c| c.id);
+                doc.id_index.insert(id, doc.chars.len());
+                doc.chars.push(CrdtChar { id, value: ch, deleted: run.deleted, parent });
+                doc.seq_counter = doc.seq_counter.max(seq);
+            }
+        }
+        Ok(doc)
     }
 
     /// Get the current text content
@@ -235,6 +326,16 @@ impl CollabDoc {
             .filter(|c| !c.deleted)
             .map(|c| c.value)
             .collect()
+    }
+
+    /// Characters held, deleted ones included. Bounds memory.
+    pub fn slot_count(&self) -> usize {
+        self.chars.len()
+    }
+
+    /// Highest sequence number seen or generated (the Lamport clock).
+    pub fn clock(&self) -> u32 {
+        self.seq_counter
     }
 
     /// Get the visible character count

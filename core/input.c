@@ -1,4 +1,10 @@
 #include "input.h"
+#include <poll.h>
+#include <strings.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "utf8.h"
 #include <errno.h>
 #include <stdio.h>
@@ -85,11 +91,13 @@ void input_enable_raw_mode(void) {
 void input_enable_mouse(void) {
   /* Enable X10 mouse (click) + SGR extended mouse (>220 columns) */
   (void)write(STDOUT_FILENO, "\x1b[?1000h", 8);
+  (void)write(STDOUT_FILENO, "\x1b[?1002h", 8);   /* motion while a button is held */
   (void)write(STDOUT_FILENO, "\x1b[?1006h", 8);
 }
 
 void input_disable_mouse(void) {
   (void)write(STDOUT_FILENO, "\x1b[?1006l", 8);
+  (void)write(STDOUT_FILENO, "\x1b[?1002l", 8);
   (void)write(STDOUT_FILENO, "\x1b[?1000l", 8);
 }
 
@@ -179,9 +187,16 @@ static int handle_csi(const char *seq, int slen) {
       p++;
     int my = parse_int(&p);
     char fin = *p; /* 'M' = press, 'm' = release */
+    if (fin == 'm' && btn == 0) {
+      g_mouse_x = mx - 1;
+      g_mouse_y = my - 1;
+      return KEY_MOUSE_UP;
+    }
     if (fin == 'M') {
       g_mouse_x = mx - 1;
       g_mouse_y = my - 1;
+      if (btn == 32)
+        return KEY_MOUSE_DRAG;
       if (btn == 64)
         return KEY_MOUSE_SCROLL_UP;
       if (btn == 65)
@@ -324,8 +339,15 @@ static int handle_csi(const char *seq, int slen) {
 }
 
 /* ── Main read function ─────────────────────────────────────── */
+static int idle_ms;
+void input_set_idle_ms(int ms) { idle_ms = (ms > 0 && ms < 100) ? ms : 0; }
+
 int input_read_key(void) {
   unsigned char c = 0;
+  if (idle_ms && !mem_src && pending_input_count == 0) {
+    struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+    if (poll(&pfd, 1, idle_ms) == 0) return 0;
+  }
   int nread = read_input_byte(&c);
 
   if (nread == 0)
@@ -431,5 +453,92 @@ int input_get_term_size(int *rows, int *cols) {
     return -1;
   *cols = ws.ws_col;
   *rows = ws.ws_row;
+  return 0;
+}
+
+/* ── [keys] key names ──────────────────────────────────────── */
+
+static void key_err(char *err, size_t errsz, const char *fmt, const char *a) {
+  if (err && errsz) snprintf(err, errsz, fmt, a ? a : "");
+}
+
+int input_parse_key_name(const char *name, char *err, size_t errsz) {
+  if (err && errsz) err[0] = '\0';
+  if (!name || !*name) { key_err(err, errsz, "empty key name", NULL); return 0; }
+
+  bool ctrl = false, alt = false, shift = false;
+  const char *p = name;
+  /* Peel "Ctrl+", "Alt+", "Shift+" prefixes; the rest is the key itself. */
+  for (;;) {
+    if (!strncasecmp(p, "ctrl+", 5) && p[5]) { ctrl = true; p += 5; }
+    else if (!strncasecmp(p, "alt+", 4) && p[4]) { alt = true; p += 4; }
+    else if (!strncasecmp(p, "shift+", 6) && p[6]) { shift = true; p += 6; }
+    else break;
+  }
+  size_t n = strlen(p);
+
+  /* Function keys */
+  if ((p[0] == 'F' || p[0] == 'f') && n >= 2 && isdigit((unsigned char)p[1])) {
+    int f = atoi(p + 1);
+    if (f >= 1 && f <= 12 && !ctrl && !alt && !shift) return KEY_F1 + f - 1;
+    key_err(err, errsz, "'%s': only plain F1-F12 are supported", name);
+    return 0;
+  }
+
+  /* Named keys */
+  static const struct { const char *name; bool c, a, s; int key; } named[] = {
+    {"up",       false, true,  false, KEY_ALT_UP},
+    {"down",     false, true,  false, KEY_ALT_DOWN},
+    {"enter",    false, true,  false, KEY_ALT_ENTER},
+    {"tab",      false, false, true,  KEY_SHIFT_TAB},
+    {"pageup",   true,  false, false, KEY_CTRL_PAGE_UP},
+    {"pagedown", true,  false, false, KEY_CTRL_PAGE_DOWN},
+    {"left",     true,  false, false, KEY_WORD_LEFT},
+    {"right",    true,  false, false, KEY_WORD_RIGHT},
+    {"up",       true,  true,  false, KEY_CTRL_ALT_UP},
+    {"down",     true,  true,  false, KEY_CTRL_ALT_DOWN},
+    {"up",       false, false, true,  KEY_SHIFT_UP},
+    {"down",     false, false, true,  KEY_SHIFT_DOWN},
+    {"left",     false, false, true,  KEY_SHIFT_LEFT},
+    {"right",    false, false, true,  KEY_SHIFT_RIGHT},
+  };
+  if (n > 1) {
+    for (size_t i = 0; i < sizeof(named) / sizeof(named[0]); i++)
+      if (!strcasecmp(p, named[i].name) && named[i].c == ctrl &&
+          named[i].a == alt && named[i].s == shift)
+        return named[i].key;
+    key_err(err, errsz, "'%s' is not a key Forge can receive", name);
+    return 0;
+  }
+
+  /* Single character */
+  unsigned char c = (unsigned char)p[0];
+  if (c < 32 || c > 126) { key_err(err, errsz, "'%s' is not a printable key", name); return 0; }
+  if (ctrl && (shift || alt)) {
+    key_err(err, errsz, "'%s': terminals can't tell Ctrl+Shift or Ctrl+Alt combinations "
+                        "apart from plain Ctrl+key", name);
+    return 0;
+  }
+  if (ctrl) {
+    int k = 0;
+    if (isalpha(c)) k = tolower(c) - 'a' + 1;
+    else if (c == '\\') k = 28;
+    else if (c == ']') k = 29;
+    else if (c == '/') k = 31;
+    if (!k) { key_err(err, errsz, "'%s': Ctrl works with letters and \\ ] /", name); return 0; }
+    if (k == 8)  { key_err(err, errsz, "'%s' is the same key as Backspace", name); return 0; }
+    if (k == 9)  { key_err(err, errsz, "'%s' is the same key as Tab", name); return 0; }
+    if (k == 13) { key_err(err, errsz, "'%s' is the same key as Enter", name); return 0; }
+    return k;
+  }
+  if (alt) {
+    if (shift) {
+      if (!isalpha(c)) { key_err(err, errsz, "'%s': Shift only applies to letters here", name); return 0; }
+      c = (unsigned char)toupper(c);
+    }
+    return KEY_ALT(c);
+  }
+  key_err(err, errsz, "'%s': bind a key with Ctrl, Alt or a function key, "
+                      "or a plain key would stop you typing", name);
   return 0;
 }

@@ -30,7 +30,7 @@ async fn main() {
         }
         return;
     }
-    eprintln!("forge-net v0.1 starting...");
+    eprintln!("forge-net v{} starting...", env!("CARGO_PKG_VERSION"));
 
     // The control socket lives in the per-user config dir (not world-writable /tmp).
     let net_dir = net_config_dir();

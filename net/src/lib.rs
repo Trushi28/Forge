@@ -7,6 +7,7 @@ pub mod collab;
 pub mod crdt;
 pub mod crypto;
 pub mod discovery;
+pub mod editsync;
 pub mod guild;
 pub mod ipc;
 pub mod peer;

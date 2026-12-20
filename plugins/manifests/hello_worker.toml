@@ -1,0 +1,7 @@
+name = "hello-worker"
+version = "1.0.0"
+description = "The smallest worker: says so on every save"
+kind = "worker"
+entry = "hello_worker.forge-plugin"
+min_forge = "0.2"
+permissions = ["status"]

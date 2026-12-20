@@ -167,8 +167,7 @@ static bool build_worker_c(const char *source) {
 int plugin_cli(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "build") == 0)
         return build_worker_c(argv[2]) ? 0 : 1;
-    fprintf(stderr, "Usage: forge plugin build <source.c>\n");
-    return 2;
+    return pluginmgr_cli(argc, argv);
 }
 
 static void worker_close(PluginWorker *worker, bool terminate) {
@@ -424,6 +423,21 @@ static bool worker_handle_line(PluginWorker *worker, const char *line) {
         return false;
     char action[32], message[257];
     if (!json_get_string(line, "action", action, sizeof(action))) return false;
+    /* A manifest limits what a managed worker may ask for. */
+    unsigned need = plugin_perm_for_action(action);
+    if (need && !(worker->perms & need)) {
+        if (!(worker->denied_notice & need) && g_editor_ctx && g_editor_ctx->render) {
+            worker->denied_notice |= need;
+            char who[64];
+            snprintf(who, sizeof(who), "%s", worker->name);
+            strip_controls(who);
+            render_set_status(g_editor_ctx->render,
+                              "plugin %s was refused \"%s\": its manifest has no \"%s\" permission",
+                              who, action, plugin_perm_name(need));
+            g_editor_ctx->render->full_redraw = true;
+        }
+        return true;
+    }
     if (strcmp(action, "notify") == 0) {
         if (!json_get_string(line, "message", message, sizeof(message))) return false;
         strip_controls(message);
@@ -644,7 +658,8 @@ void plugin_host_init(PluginHost *ph) {
     }
 }
 
-static bool worker_start(PluginHost *ph, const char *path) {
+static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
+                            unsigned perms, bool managed) {
     if (!ph || ph->worker_count >= PLUGIN_MAX_WORKERS || !path) return false;
     for (int i = 0; i < ph->worker_count; i++)
         if (ph->workers[i].running && strcmp(ph->workers[i].path, path) == 0)
@@ -705,13 +720,20 @@ static bool worker_start(PluginHost *ph, const char *path) {
     memset(worker, 0, sizeof(*worker));
     snprintf(worker->path, sizeof(worker->path), "%s", path);
     const char *base = strrchr(path, '/');
-    snprintf(worker->name, sizeof(worker->name), "%s", base ? base + 1 : path);
+    snprintf(worker->name, sizeof(worker->name), "%s", name ? name : (base ? base + 1 : path));
+    worker->perms = perms;
+    worker->managed = managed;
     worker->pid = pid;
     worker->input_fd = to_child[1];
     worker->output_fd = from_child[0];
     worker->running = true;
     fprintf(stderr, "forge: started plugin worker: %s\n", worker->name);
     return true;
+}
+
+/* A loose .forge-plugin file has no manifest, so nothing limits it. */
+static bool worker_start(PluginHost *ph, const char *path) {
+    return worker_start_as(ph, path, NULL, PLUGIN_PERM_ALL, false);
 }
 
 int plugin_workers_load_dir(PluginHost *ph, const char *dir) {
@@ -734,6 +756,12 @@ int plugin_workers_load_dir(PluginHost *ph, const char *dir) {
         if (worker_start(ph, full_path)) loaded++;
     }
     closedir(d);
+    /* Managed plugins: only the ones you enabled, held to their manifest. */
+    PluginInfo managed[PLUGIN_MAX_WORKERS];
+    int m = pluginmgr_enabled_workers(dir, managed, PLUGIN_MAX_WORKERS);
+    for (int i = 0; i < m; i++)
+        if (worker_start_as(ph, managed[i].entry_path, managed[i].name, managed[i].perms, true))
+            loaded++;
     return loaded;
 }
 
@@ -750,6 +778,53 @@ void plugin_workers_poll(PluginHost *ph) {
     if (!ph || !ph->initialized) return;
     for (int i = 0; i < ph->worker_count; i++)
         if (ph->workers[i].running) worker_read_available(&ph->workers[i]);
+}
+
+static void workers_compact(PluginHost *ph) {
+    for (int i = 0; i < ph->worker_count;) {
+        if (ph->workers[i].running) { i++; continue; }
+        ph->workers[i] = ph->workers[--ph->worker_count];
+        memset(&ph->workers[ph->worker_count], 0, sizeof(ph->workers[0]));
+    }
+}
+
+int plugin_workers_reconcile(PluginHost *ph, const char *dir, int slot) {
+    if (!ph || !ph->initialized || !dir || slot < 0 || slot >= 4) return 0;
+    char state[1100];
+    snprintf(state, sizeof(state), "%s", dir);
+    char *slash = strrchr(state, '/');
+    if (!slash) return 0;
+    snprintf(slash, sizeof(state) - (size_t)(slash - state), "/plugins.toml");
+    struct stat st;
+    long s = 0, ns = 0;
+    if (stat(state, &st) == 0) { s = (long)st.st_mtim.tv_sec; ns = (long)st.st_mtim.tv_nsec; }
+    if (s == ph->state_stamp[slot][0] && ns == ph->state_stamp[slot][1]) return 0;
+    ph->state_stamp[slot][0] = s;
+    ph->state_stamp[slot][1] = ns;
+
+    PluginInfo want[PLUGIN_MAX_WORKERS];
+    int n = pluginmgr_enabled_workers(dir, want, PLUGIN_MAX_WORKERS);
+    int changed = 0;
+    for (int i = 0; i < ph->worker_count; i++) {
+        PluginWorker *w = &ph->workers[i];
+        if (!w->running || !w->managed) continue;
+        bool keep = false;
+        for (int k = 0; k < n && !keep; k++)
+            keep = strcmp(want[k].entry_path, w->path) == 0;
+        if (!keep && strncmp(w->path, dir, strlen(dir)) == 0) {
+            worker_close(w, true);
+            changed++;
+        }
+    }
+    workers_compact(ph);
+    for (int k = 0; k < n; k++) {
+        bool running = false;
+        for (int i = 0; i < ph->worker_count && !running; i++)
+            running = ph->workers[i].running && strcmp(ph->workers[i].path, want[k].entry_path) == 0;
+        if (!running && worker_start_as(ph, want[k].entry_path, want[k].name, want[k].perms, true))
+            changed++;
+    }
+    return changed;
 }
 
 void plugin_workers_stop_all(PluginHost *ph) {

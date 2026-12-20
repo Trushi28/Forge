@@ -7,7 +7,7 @@
 //!   - Guild state management
 
 use forge_net::crdt::CollabDoc;
-use forge_net::collab::{CollabManager, SessionState};
+use forge_net::collab::{CollabManager, CollabSession, SessionState};
 use forge_net::guild::{GuildPeer, GuildState};
 use forge_net::ipc::{IncomingMsg, OutgoingMsg};
 use std::time::SystemTime;
@@ -126,82 +126,65 @@ fn make_peer(handle: &str) -> GuildPeer {
 #[test]
 fn test_collab_session_create_accept_close() {
     let mut mgr = CollabManager::new();
-    let peer = make_peer("alice");
-
-    // Create session
-    let id = mgr.create_session("main.c", &peer, "int main() {}");
+    let id = mgr.new_id();
     assert!(id > 0);
+    mgr.insert(CollabSession::new_host(id, "main.c", "me", "int main() {}"));
 
-    // Session should be pending
     {
-        let session = mgr.get_session(id).unwrap();
+        let session = mgr.get(id).unwrap();
         assert_eq!(session.state, SessionState::Pending);
         assert_eq!(session.file, "main.c");
-        assert_eq!(session.peer_handle, "alice");
-    }
-
-    // Accept
-    {
-        let session = mgr.get_session(id).unwrap();
-        session.accept();
+        assert!(session.is_host());
+        assert_eq!(session.invite("alice", "127.0.0.1:1").unwrap(), 2, "first guest gets agent 2");
+        assert!(session.invite("alice", "").is_err(), "no double invitation");
+        assert!(session.invite("me", "").is_err(), "cannot invite yourself");
+        let step = session.on_accept("alice");
         assert_eq!(session.state, SessionState::Active);
+        assert!(!step.sends.is_empty(), "the newcomer is sent the document");
     }
+    assert_eq!(mgr.open_ids(), vec![id]);
 
-    // Active sessions should include this one
-    let active = mgr.active_sessions();
-    assert!(active.contains(&id));
-
-    // Close
-    mgr.close_session(id);
-    {
-        let session = mgr.get_session(id).unwrap();
-        assert_eq!(session.state, SessionState::Closed);
-    }
-
-    // Cleanup should remove it
+    let step = mgr.get(id).unwrap().end_local();
+    assert_eq!(step.end_notify, vec!["alice".to_string()]);
+    assert!(mgr.get(id).unwrap().is_closed());
     mgr.cleanup();
-    assert!(mgr.get_session(id).is_none());
+    assert!(mgr.get(id).is_none());
 }
 
 #[test]
 fn test_collab_local_edits_produce_ops() {
-    let mut mgr = CollabManager::new();
-    let peer = make_peer("bob");
+    let mut s = CollabSession::new_host(1, "test.rs", "me", "fn main()");
+    s.invite("bob", "").unwrap();
+    s.on_accept("bob");
 
-    let id = mgr.create_session("test.rs", &peer, "fn main()");
-    let session = mgr.get_session(id).unwrap();
-    session.accept();
-
-    // Local insert
-    let op = session.local_insert(9, '{');
-    assert_eq!(session.text(), "fn main(){");
-
-    // Editor edits arrive as byte offsets and become one op per character
-    let ops = session.local_edit("fn main(){".len(), true, "é}");
-    assert_eq!(ops.len(), 2);
-    assert_eq!(session.text(), "fn main(){é}");
-
-    // Verify the op can be applied to another doc
-    let mut remote = CollabDoc::from_text(2, "fn main()");
-    remote.apply_op(&op);
-    assert_eq!(remote.text(), "fn main(){");
+    // Editor edits arrive as byte offsets and travel as one numbered message
+    let step = s.local_edit("fn main()".len(), true, "é}", u64::MAX);
+    assert_eq!(s.text(), "fn main()é}");
+    assert_eq!(step.sends.len(), 1);
+    assert_eq!(step.sends[0].to, "bob");
+    match &step.sends[0].body {
+        forge_net::collab::StreamBody::Ops { ops, origin } => {
+            assert_eq!(ops.len(), 2);
+            assert!(origin.is_empty());
+        }
+        other => panic!("expected ops, got {other:?}"),
+    }
+    // snapshot (1 message) + roster + this edit: numbers keep counting up
+    assert!(step.sends[0].seq >= 2);
 }
 
 #[test]
-fn test_collab_find_session() {
-    let mut mgr = CollabManager::new();
-    let alice = make_peer("alice");
-    let bob = make_peer("bob");
-
-    let id1 = mgr.create_session("file1.c", &alice, "");
-    let id2 = mgr.create_session("file2.c", &bob, "");
-
-    mgr.get_session(id1).unwrap().accept();
-    mgr.get_session(id2).unwrap().accept();
-
-    assert_eq!(mgr.find_session("file1.c", "alice"), Some(id1));
-    assert_eq!(mgr.find_session("file2.c", "bob"), Some(id2));
-    assert_eq!(mgr.find_session("file3.c", "charlie"), None);
+fn test_collab_session_holds_a_limited_number_of_people() {
+    let mut s = CollabSession::new_host(1, "f", "me", "");
+    for i in 0..forge_net::collab::MAX_MEMBERS {
+        assert!(s.invite(&format!("p{i}"), "").is_ok());
+    }
+    assert!(s.invite("one-too-many", "").is_err());
+    // someone leaves, a place frees up, and their agent id is not reused
+    s.on_accept("p0");
+    s.on_end("p0");
+    let agent = s.invite("one-too-many", "").unwrap();
+    assert_eq!(agent as usize, 2 + forge_net::collab::MAX_MEMBERS);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -372,22 +355,31 @@ fn test_guild_pings() {
 // ═══════════════════════════════════════════════════════════════
 
 #[test]
-fn test_collab_responder_session_syncs_initial_text() {
-    // Initiator and responder start from the same document text, so ops converge.
-    let peer = make_peer("peer");
-    let mut a = CollabManager::new();
-    let mut b = CollabManager::new();
-    let id = a.create_session("f.c", &peer, "hello");
-    // Responder-side session is created from the request (Pending until accepted).
-    b.accept_session(id, "f.c", &peer, "hello");
-    assert_eq!(b.get_session(id).unwrap().state, SessionState::Pending);
-    b.get_session(id).unwrap().accept();
-    assert!(b.active_sessions().contains(&id));
+fn test_collab_member_joins_from_a_snapshot() {
+    use std::time::Instant;
+    let mut host = CollabSession::new_host(7, "f.c", "me", "hello");
+    let agent = host.invite("peer", "").unwrap();
+    let mut member = CollabSession::new_member(7, "f.c", "peer", "me", agent);
+    assert_eq!(member.state, SessionState::Pending);
+    let now = Instant::now();
+    let mut joined = None;
+    for send in host.on_accept("peer").sends {
+        for ev in member.on_stream("me", send.seq, send.body, now).events {
+            if let forge_net::collab::Event::Joined { text } = ev {
+                joined = Some(text);
+            }
+        }
+    }
+    assert_eq!(joined.as_deref(), Some("hello"));
+    assert_eq!(member.state, SessionState::Active);
 
-    let op = a.get_session(id).unwrap().local_insert(5, '!');
-    let (pos, is_insert, len) = b.get_session(id).unwrap().apply_remote_get_edit(&op);
-    assert_eq!((pos, is_insert, len), (5, true, 1));
-    assert_eq!(b.get_session(id).unwrap().text(), "hello!");
+    // an edit on the host reaches the member at the right byte offset
+    let step = host.local_edit(5, true, "!", u64::MAX);
+    let send = &step.sends[0];
+    let events = member.on_stream("me", send.seq, send.body.clone(), now).events;
+    assert!(events.iter().any(|e| matches!(e,
+        forge_net::collab::Event::Remote { pos: 5, is_insert: true, len: 1, .. })), "{events:?}");
+    assert_eq!(member.text(), "hello!");
 }
 
 #[test]
@@ -607,14 +599,15 @@ async fn test_ipc_reports_failures_instead_of_dropping_them() {
     let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
     assert_eq!(v["type"], "COLLAB_ENDED", "{v}");
     assert!(v["reason"].as_str().unwrap().contains("could not reach bob"));
-    assert!(h.collab_mgr.lock().await.open_sessions().is_empty());
+    assert!(h.collab_mgr.lock().await.open_ids().is_empty());
 
     // accepting a request whose sender has gone away
-    let id = h.collab_mgr.lock().await.accept_session(42, "a", &unreachable_peer("bob"), "x");
+    let id = 42;
+    h.collab_mgr.lock().await.insert(CollabSession::new_member(id, "a", "me", "bob", 2));
     h.send(&format!(r#"{{"type":"COLLAB_ACCEPT","session_id":{id}}}"#)).await;
     let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
     assert_eq!(v["type"], "COLLAB_ENDED", "{v}");
-    assert!(h.collab_mgr.lock().await.open_sessions().is_empty());
+    assert!(h.collab_mgr.lock().await.open_ids().is_empty());
 
     // accepting something that was never offered
     h.send(r#"{"type":"COLLAB_ACCEPT","session_id":999}"#).await;
@@ -630,8 +623,11 @@ async fn test_ipc_collab_end_closes_the_session() {
     h.recv().await;
     let id = {
         let mut cm = h.collab_mgr.lock().await;
-        let id = cm.create_session("a", &unreachable_peer("bob"), "x");
-        cm.get_session(id).unwrap().accept();
+        let id = cm.new_id();
+        cm.insert(CollabSession::new_host(id, "a", "me", "x"));
+        let s = cm.get(id).unwrap();
+        s.invite("bob", "").unwrap();
+        s.on_accept("bob");
         id
     };
     // cursor updates for a live session are accepted silently
@@ -640,7 +636,7 @@ async fn test_ipc_collab_end_closes_the_session() {
     let v: serde_json::Value = serde_json::from_str(&h.recv().await).unwrap();
     assert_eq!(v["type"], "COLLAB_ENDED", "{v}");
     assert_eq!(v["session_id"], id);
-    assert!(h.collab_mgr.lock().await.open_sessions().is_empty());
+    assert!(h.collab_mgr.lock().await.open_ids().is_empty());
 }
 
 #[tokio::test]
@@ -659,16 +655,22 @@ async fn test_silent_peer_goes_offline_and_its_session_ends() {
     gs.add_peer(cid);
     let h = Harness::new("expire", gs);
     let mut rx = h.events.subscribe();
+    let host_with = |cm: &mut CollabManager, file: &str, who: &str, accepted: bool| {
+        let id = cm.new_id();
+        cm.insert(CollabSession::new_host(id, file, "me", ""));
+        let s = cm.get(id).unwrap();
+        s.invite(who, "").unwrap();
+        if accepted {
+            s.on_accept(who);
+        }
+        id
+    };
     let (with_bob, with_ann) = {
         let mut cm = h.collab_mgr.lock().await;
-        let b = cm.create_session("a", &make_peer("bob"), "");
-        let a = cm.create_session("b", &make_peer("ann"), "");
-        cm.get_session(b).unwrap().accept();
-        cm.get_session(a).unwrap().accept();
-        (b, a)
+        (host_with(&mut cm, "a", "bob", true), host_with(&mut cm, "b", "ann", true))
     };
     // a request still waiting for cid's answer
-    let pending = h.collab_mgr.lock().await.create_session("c", &make_peer("cid"), "");
+    let pending = host_with(&mut *h.collab_mgr.lock().await, "c", "cid", false);
     h.runtime.expire_peers(std::time::Duration::from_secs(100)).await;
 
     let mut offline = Vec::new();
@@ -682,7 +684,7 @@ async fn test_silent_peer_goes_offline_and_its_session_ends() {
     }
     assert_eq!(offline, vec!["bob".to_string()]);
     assert_eq!(ended, vec![with_bob]);
-    let mut open: Vec<u64> = h.collab_mgr.lock().await.open_sessions().iter().map(|s| s.0).collect();
+    let mut open: Vec<u64> = h.collab_mgr.lock().await.open_ids();
     open.sort();
     let mut want = vec![with_ann, pending];
     want.sort();
@@ -767,21 +769,8 @@ async fn test_two_daemons_relay_edits_cursor_presence_and_end() {
         });
     }
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    // a shared session on both sides
-    let text = "héllo";
-    let sid = {
-        let mut cm = alice.collab_mgr.lock().await;
-        let id = cm.create_session("f.txt", &make_peer("bob"), text);
-        cm.get_session(id).unwrap().accept();
-        id
-    };
-    {
-        let mut cm = bob.collab_mgr.lock().await;
-        cm.accept_session(sid, "f.txt", &make_peer("alice"), text);
-        cm.get_session(sid).unwrap().accept();
-    }
     let mut bob_rx = bob.events.subscribe();
+    let mut alice_rx = alice.events.subscribe();
 
     // presence: alice's first message brings her online on bob's side
     alice
@@ -792,35 +781,56 @@ async fn test_two_daemons_relay_edits_cursor_presence_and_end() {
     assert!(matches!(ev, OutgoingMsg::PeerOnline { ref handle, .. } if handle == "alice"));
     // bob now knows alice from her heartbeat alone (no address in it):
     // replies must still reach her through the trusted contact's address
-    let mut alice_rx = alice.events.subscribe();
     bob.send_to_handle("alice", PeerMsg::Chat { from: "bob".into(), text: "hi back".into() })
         .await
         .expect("reply to a peer known only from its heartbeat");
     next_event(&mut alice_rx, |e| matches!(e, OutgoingMsg::ChatRecv { .. })).await;
+    // alice must know bob as well to invite him
+    bob.send_to_handle("alice", PeerMsg::Presence { from: "bob".into(), guild: "test-guild".into(), file: String::new() })
+        .await
+        .unwrap();
+    next_event(&mut alice_rx, |e| matches!(e, OutgoingMsg::PeerOnline { .. })).await;
+
+    // alice hosts "héllo" and invites bob; bob accepts and receives the document
+    let sid = {
+        let mut cm = alice.collab_mgr.lock().await;
+        let id = cm.new_id();
+        cm.insert(CollabSession::new_host(id, "f.txt", "alice", "héllo"));
+        id
+    };
+    let agent = alice.collab_mgr.lock().await.get(sid).unwrap().invite("bob", "").unwrap();
+    alice
+        .send_to_handle("bob", PeerMsg::CollabRequest { session_id: sid, from: "alice".into(), file: "f.txt".into(), agent })
+        .await
+        .unwrap();
+    next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::CollabRequest { .. })).await;
+    bob.send_to_handle("alice", PeerMsg::CollabAccept { session_id: sid, from: "bob".into() })
+        .await
+        .unwrap();
+    let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::CollabJoined { .. })).await;
+    assert!(matches!(ev, OutgoingMsg::CollabJoined { ref text, ref host, .. } if text == "héllo" && host == "alice"));
+    let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::CollabRoster { .. })).await;
+    assert!(matches!(ev, OutgoingMsg::CollabRoster { ref members, .. } if members == &["alice", "bob"]));
+    next_event(&mut alice_rx, |e| matches!(e, OutgoingMsg::CollabAccepted { .. })).await;
 
     // an edit after the two-byte "é", as the editor sends it (byte offsets)
-    let ops = {
-        let mut cm = alice.collab_mgr.lock().await;
-        cm.get_session(sid).unwrap().local_edit("hé".len(), true, "→")
-    };
-    for op in ops {
-        let op_json = serde_json::to_string(&op).unwrap();
-        alice
-            .send_to_handle("bob", PeerMsg::CollabOp { session_id: sid, from: "alice".into(), op_json })
-            .await
-            .unwrap();
-    }
+    assert!(alice.run_session(sid, |s, _| s.local_edit("hé".len(), true, "→", u64::MAX)).await);
     let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::CrdtRemote { .. })).await;
     let json = serde_json::to_value(&ev).unwrap();
     let op: serde_json::Value = serde_json::from_str(json["op_json"].as_str().unwrap()).unwrap();
     assert_eq!(op["pos"], 3, "byte offset after \"hé\": {op}");
     assert_eq!(op["is_insert"], true);
     assert_eq!(op["text"], "→");
-    assert_eq!(bob.collab_mgr.lock().await.get_session(sid).unwrap().text(), "hé→llo");
+    assert_eq!(bob.collab_mgr.lock().await.get(sid).unwrap().text(), "hé→llo");
+
+    // and bob's edit travels back through the host
+    assert!(bob.run_session(sid, |s, _| s.local_edit(0, true, "X", u64::MAX)).await);
+    next_event(&mut alice_rx, |e| matches!(e, OutgoingMsg::CrdtRemote { .. })).await;
+    assert_eq!(alice.collab_mgr.lock().await.get(sid).unwrap().text(), "Xhé→llo");
 
     // cursor relay, with the sender's color; a bad color is dropped
     alice
-        .send_to_handle("bob", PeerMsg::Cursor { session_id: sid, from: "alice".into(), line: 0, col: 6, color: "#3fae5a".into() })
+        .send_to_handle("bob", PeerMsg::Cursor { session_id: sid, from: "alice".into(), line: 0, col: 6, color: "#3fae5a".into(), origin: String::new() })
         .await
         .unwrap();
     let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::CursorRemote { .. })).await;
@@ -831,15 +841,15 @@ async fn test_two_daemons_relay_edits_cursor_presence_and_end() {
         _ => unreachable!(),
     }
     alice
-        .send_to_handle("bob", PeerMsg::Cursor { session_id: sid, from: "alice".into(), line: 1, col: 0, color: "\u{1b}[31m".into() })
+        .send_to_handle("bob", PeerMsg::Cursor { session_id: sid, from: "alice".into(), line: 1, col: 0, color: "\u{1b}[31m".into(), origin: String::new() })
         .await
         .unwrap();
     let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::CursorRemote { .. })).await;
     assert!(matches!(ev, OutgoingMsg::CursorRemote { ref color, .. } if color.is_empty()));
 
-    // a cursor for a session alice is not part of is ignored, then the end arrives
+    // a cursor for a session alice is not part of is ignored (and answered with an end), then the end arrives
     alice
-        .send_to_handle("bob", PeerMsg::Cursor { session_id: sid + 1, from: "alice".into(), line: 9, col: 9, color: String::new() })
+        .send_to_handle("bob", PeerMsg::Cursor { session_id: sid + 1, from: "alice".into(), line: 9, col: 9, color: String::new(), origin: String::new() })
         .await
         .unwrap();
     alice
@@ -851,7 +861,7 @@ async fn test_two_daemons_relay_edits_cursor_presence_and_end() {
     })
     .await;
     assert!(matches!(ev, OutgoingMsg::CollabEnded { session_id, .. } if session_id == sid), "{ev:?}");
-    assert!(bob.collab_mgr.lock().await.open_sessions().is_empty());
+    assert!(bob.collab_mgr.lock().await.open_ids().is_empty());
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -866,6 +876,7 @@ fn test_profile_colors_become_hex() {
 
 #[tokio::test]
 async fn test_ops_are_only_accepted_from_the_sessions_peer() {
+    use forge_net::collab::StreamBody;
     use forge_net::peer::PeerMsg;
     let base = std::env::temp_dir().join(format!("forge-test-forge-{}", std::process::id()));
     let (pa, pb) = (free_port(), free_port());
@@ -881,44 +892,65 @@ async fn test_ops_are_only_accepted_from_the_sessions_peer() {
     }
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-    // bob co-edits with carol; alice tries to write into that session
+    // bob hosts a session with carol; alice tries to write into it
     let carol_sid = {
         let mut cm = bob.collab_mgr.lock().await;
-        let id = cm.create_session("f", &make_peer("carol"), "abc");
-        cm.get_session(id).unwrap().accept();
+        let id = cm.new_id();
+        cm.insert(CollabSession::new_host(id, "f", "bob", "abc"));
+        let s = cm.get(id).unwrap();
+        s.invite("carol", "").unwrap();
+        s.on_accept("carol");
         id
     };
-    let forged = r#"{"pos":0,"is_insert":true,"text":"evil"}"#.to_string();
+    let forged = forge_net::crdt::CrdtOp::Insert {
+        id: forge_net::crdt::CharId { agent: 9, seq: 50 },
+        value: 'x',
+        parent: None,
+    };
     let mut bob_rx = bob.events.subscribe();
     alice
-        .send_to_handle("bob", PeerMsg::CollabOp { session_id: carol_sid, from: "alice".into(), op_json: forged })
+        .send_to_handle(
+            "bob",
+            PeerMsg::CollabStream {
+                session_id: carol_sid,
+                from: "alice".into(),
+                seq: 0,
+                body: StreamBody::Ops { ops: vec![forged], origin: String::new() },
+            },
+        )
         .await
         .unwrap();
 
     // alice thinks she has a session bob does not know (bob restarted)
     let lost = {
         let mut cm = alice.collab_mgr.lock().await;
-        let id = cm.create_session("g", &make_peer("bob"), "x");
-        cm.get_session(id).unwrap().accept();
+        let id = cm.new_id();
+        cm.insert(CollabSession::new_member(id, "g", "alice", "bob", 2));
         id
     };
     let mut alice_rx = alice.events.subscribe();
-    let op = {
-        let mut cm = alice.collab_mgr.lock().await;
-        cm.get_session(lost).unwrap().local_insert(0, 'y')
-    };
     alice
-        .send_to_handle("bob", PeerMsg::CollabOp { session_id: lost, from: "alice".into(), op_json: serde_json::to_string(&op).unwrap() })
+        .send_to_handle(
+            "bob",
+            PeerMsg::CollabStream {
+                session_id: lost,
+                from: "alice".into(),
+                seq: 0,
+                body: StreamBody::Roster { members: vec!["bob".into(), "alice".into()] },
+            },
+        )
         .await
         .unwrap();
     let ev = next_event(&mut alice_rx, |e| matches!(e, OutgoingMsg::CollabEnded { .. })).await;
     assert!(matches!(ev, OutgoingMsg::CollabEnded { session_id, .. } if session_id == lost));
-    assert!(alice.collab_mgr.lock().await.open_sessions().is_empty());
+    assert!(alice.collab_mgr.lock().await.open_ids().is_empty());
 
     // nothing from the forged op ever reached bob's editor
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     while let Ok(ev) = bob_rx.try_recv() {
         assert!(!matches!(ev, OutgoingMsg::CrdtRemote { .. }), "forged op forwarded: {ev:?}");
     }
-    assert_eq!(bob.collab_mgr.lock().await.get_session(carol_sid).unwrap().text(), "abc");
+    assert_eq!(bob.collab_mgr.lock().await.get(carol_sid).unwrap().text(), "abc");
     let _ = std::fs::remove_dir_all(base);
 }
+

@@ -1,6 +1,6 @@
 //! Encrypted peer-to-peer protocol for Forge guild traffic.
 
-use crate::collab::CollabManager;
+use crate::collab::{CollabManager, CollabSession, Event, Step, StreamBody};
 use crate::crypto::CryptoSession;
 use crate::crypto::{ContactBook, EncryptedFrame, Identity, Invite, TrustDecision};
 use crate::guild::GuildState;
@@ -22,9 +22,9 @@ use tokio::time::{timeout, Duration};
 const MAX_PLAIN_FRAME: usize = 128 * 1024;
 const MAX_ENCRYPTED_FRAME: usize = 2 * 1024 * 1024;
 const MAX_SHARED_FILE_BYTES: usize = 700 * 1024;
-const MAX_SHARED_FILE_B64: usize = ((MAX_SHARED_FILE_BYTES + 2) / 3) * 4;
-const MAX_COLLAB_TEXT_BYTES: usize = 700 * 1024;
-const PROTOCOL_VERSION: u16 = 3;
+const MAX_SHARED_FILE_B64: usize = MAX_SHARED_FILE_BYTES.div_ceil(3) * 4;
+/// 4: co-editing is numbered streams relayed by a host (see collab.rs)
+const PROTOCOL_VERSION: u16 = 4;
 
 #[derive(Clone)]
 pub struct PeerRuntime {
@@ -138,7 +138,8 @@ pub enum PeerMsg {
         session_id: u64,
         from: String,
         file: String,
-        initial_text: String,
+        /// The agent id the host assigns to the person invited
+        agent: u32,
     },
 
     #[serde(rename = "COLLAB_ACCEPT")]
@@ -147,11 +148,13 @@ pub enum PeerMsg {
     #[serde(rename = "COLLAB_DECLINE")]
     CollabDecline { session_id: u64, from: String },
 
-    #[serde(rename = "COLLAB_OP")]
-    CollabOp {
+    /// A numbered message of the session's text stream (see collab.rs)
+    #[serde(rename = "COLLAB_STREAM")]
+    CollabStream {
         session_id: u64,
         from: String,
-        op_json: String,
+        seq: u64,
+        body: StreamBody,
     },
 
     #[serde(rename = "CURSOR")]
@@ -163,6 +166,9 @@ pub enum PeerMsg {
         /// The sender's guild color ("#rrggbb"); absent from older peers
         #[serde(default)]
         color: String,
+        /// Whose cursor this is. Only the host may relay someone else's.
+        #[serde(default)]
+        origin: String,
     },
 
     #[serde(rename = "COLLAB_END")]
@@ -304,6 +310,14 @@ impl PeerRuntime {
                 runtime.expire_peers(Duration::from_secs(100)).await;
             }
         });
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tick.tick().await;
+                runtime.check_collab_stalls().await;
+            }
+        });
     }
 
     pub async fn expire_peers(&self, after: Duration) {
@@ -313,25 +327,8 @@ impl PeerRuntime {
         }
         // End sessions with peers that just went silent. A peer not heard
         // from yet (e.g. a request sent right after a restart) keeps its session.
-        let ended: Vec<(u64, String)> = {
-            let mut cm = self.collab_mgr.lock().await;
-            let stale: Vec<(u64, String)> = cm
-                .open_sessions()
-                .into_iter()
-                .filter(|(_, peer)| gone.contains(peer))
-                .collect();
-            for (id, _) in &stale {
-                cm.close_session(*id);
-            }
-            cm.cleanup();
-            stale
-        };
-        for (session_id, peer) in ended {
-            let _ = self.events.send(OutgoingMsg::CollabEnded {
-                session_id,
-                peer: peer.clone(),
-                reason: format!("{peer} went offline"),
-            });
+        if !gone.is_empty() {
+            self.peers_went_offline(&gone).await;
         }
     }
 
@@ -564,7 +561,7 @@ pub(crate) async fn handle_peer_msg(
         | PeerMsg::CollabRequest { from, .. }
         | PeerMsg::CollabAccept { from, .. }
         | PeerMsg::CollabDecline { from, .. }
-        | PeerMsg::CollabOp { from, .. }
+        | PeerMsg::CollabStream { from, .. }
         | PeerMsg::Cursor { from, .. }
         | PeerMsg::CollabEnd { from, .. } => *from = authenticated_peer.to_string(),
     }
@@ -660,180 +657,243 @@ async fn handle_peer_msg_inner(msg: PeerMsg, runtime: &PeerRuntime, authenticate
                 .await
                 .remove_shared_file(&name, &from);
         }
-        PeerMsg::CollabRequest {
-            session_id,
-            from,
-            file,
-            initial_text,
-        } => {
-            if initial_text.len() > MAX_COLLAB_TEXT_BYTES { return; }
-            // Create the responder-side session now; without it, accepting later
-            // found no session and nothing was ever sent back.
-            let peer = runtime.guild_state.lock().await.find_peer(&from).cloned();
-            if let Some(peer) = peer {
-                let mut manager = runtime.collab_mgr.lock().await;
-                if manager.has_session(session_id) {
+        PeerMsg::CollabRequest { session_id, from, file, agent } => {
+            if agent < 2 {
+                return;
+            }
+            let peer_known = runtime.guild_state.lock().await.find_peer(&from).is_some();
+            let me = runtime.guild_state.lock().await.my_handle.clone();
+            if !peer_known {
+                return;
+            }
+            let file: String = file.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
+            {
+                let mut cm = runtime.collab_mgr.lock().await;
+                if cm.has(session_id) {
                     return;
                 }
-                manager.accept_session(session_id, &file, &peer, &initial_text);
+                cm.insert(CollabSession::new_member(session_id, &file, &me, &from, agent));
             }
             let _ = runtime.events.send(OutgoingMsg::CollabRequest {
                 session_id,
                 from,
                 file,
-                initial_text,
             });
         }
         PeerMsg::CollabAccept { session_id, from } => {
-            let accepted = if let Some(s) = runtime.collab_mgr.lock().await.get_session(session_id) {
-                if s.peer_handle == from {
-                    s.accept();
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !accepted { return; }
-            let _ = runtime.events.send(OutgoingMsg::CollabAccepted {
-                session_id,
-                peer: from,
-            });
+            runtime.run_session(session_id, |s, _| s.on_accept(&from)).await;
         }
         PeerMsg::CollabDecline { session_id, from } => {
-            let declined = if let Some(s) = runtime.collab_mgr.lock().await.get_session(session_id) {
-                if s.peer_handle == from {
-                    s.close();
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !declined { return; }
-            let _ = runtime.events.send(OutgoingMsg::CollabDeclined {
-                session_id,
-                peer: from,
-            });
+            runtime.run_session(session_id, |s, _| s.on_decline(&from)).await;
         }
-        PeerMsg::CollabOp {
-            session_id,
-            from: _,
-            op_json,
-        } => {
-            // Apply the op to our copy and tell the editor where it landed.
-            // Only the session's own peer may edit it, and only well-formed
-            // CRDT operations are applied: nothing is passed through raw.
-            enum Outcome {
-                Edit(String),
-                Unknown,
-                Ignore,
+        PeerMsg::CollabStream { session_id, from, seq, body } => {
+            let known = runtime
+                .run_session(session_id, |s, now| s.on_stream(&from, seq, body, now))
+                .await;
+            if !known {
+                // e.g. we restarted mid-session: tell the sender it is over
+                // instead of silently dropping its edits.
+                runtime.tell_ended(session_id, authenticated_peer);
             }
-            let outcome = {
+        }
+        PeerMsg::Cursor { session_id, from, line, col, color, origin } => {
+            let verdict = {
                 let mut cm = runtime.collab_mgr.lock().await;
-                match cm.get_session(session_id) {
-                    None => Outcome::Unknown,
-                    Some(s) if s.peer_handle != authenticated_peer => Outcome::Ignore,
-                    Some(s) if !s.is_active() => Outcome::Unknown,
-                    Some(session) => match serde_json::from_str::<crate::crdt::CrdtOp>(&op_json) {
-                        Ok(op) => {
-                            let (pos, is_insert, text_len) = session.apply_remote_get_edit(&op);
-                            let text = match &op {
-                                crate::crdt::CrdtOp::Insert { value, .. } => value.to_string(),
-                                _ => String::new(),
-                            };
-                            Outcome::Edit(
-                                serde_json::json!({
-                                    "pos": pos,
-                                    "is_insert": is_insert,
-                                    "text_len": text_len,
-                                    "text": text,
-                                })
-                                .to_string(),
-                            )
-                        }
-                        Err(_) => Outcome::Ignore,
-                    },
+                match cm.get(session_id) {
+                    None => Err(true),
+                    Some(s) => s.accept_cursor(&from, &origin).ok_or(false),
                 }
             };
-            match outcome {
-                Outcome::Edit(op_json) => {
-                    let _ = runtime.events.send(OutgoingMsg::CrdtRemote { session_id, op_json });
-                }
-                Outcome::Unknown => {
-                    // e.g. we restarted mid-session: tell the sender it is over
-                    // instead of silently dropping its edits.
-                    let me = runtime.guild_state.lock().await.my_handle.clone();
-                    let rt = runtime.clone();
-                    let peer = authenticated_peer.to_string();
-                    tokio::spawn(async move {
-                        let _ = rt
-                            .send_to_handle(&peer, PeerMsg::CollabEnd { session_id, from: me })
-                            .await;
-                    });
-                }
-                Outcome::Ignore => {}
-            }
-        }
-        PeerMsg::Cursor {
-            session_id,
-            from,
-            line,
-            col,
-            color,
-        } => {
-            let state = runtime
-                .collab_mgr
-                .lock()
-                .await
-                .get_session(session_id)
-                .map(|s| (s.peer_handle == from, s.is_active()));
-            let active = match state {
-                Some((true, true)) => true,
-                Some((false, _)) => return, // not this peer's session
-                _ => {
-                    // unknown or ended here: tell the sender
-                    let me = runtime.guild_state.lock().await.my_handle.clone();
-                    let rt = runtime.clone();
-                    tokio::spawn(async move {
-                        let _ = rt.send_to_handle(&from, PeerMsg::CollabEnd { session_id, from: me }).await;
-                    });
+            let (who, relay) = match verdict {
+                Ok(v) => v,
+                Err(unknown) => {
+                    if unknown {
+                        runtime.tell_ended(session_id, authenticated_peer);
+                    }
                     return;
                 }
             };
-            if !active || line < 0 || col < 0 {
+            if line < 0 || col < 0 {
                 return;
             }
             let color = if is_hex_color(&color) { color } else { String::new() };
             let _ = runtime.events.send(OutgoingMsg::CursorRemote {
                 session_id,
-                peer: from,
+                peer: who.clone(),
                 line,
                 col,
-                color,
+                color: color.clone(),
             });
-        }
-        PeerMsg::CollabEnd { session_id, from } => {
-            let ended = {
-                let mut cm = runtime.collab_mgr.lock().await;
-                match cm.get_session(session_id) {
-                    Some(s) if s.peer_handle == from => {
-                        s.close();
-                        true
-                    }
-                    _ => false,
-                }
-            };
-            if ended {
-                let _ = runtime.events.send(OutgoingMsg::CollabEnded {
+            for to in relay {
+                let msg = PeerMsg::Cursor {
                     session_id,
-                    peer: from.clone(),
-                    reason: format!("{from} left the session"),
-                });
+                    from: String::new(), // filled in as the sender's own handle below
+                    line,
+                    col,
+                    color: color.clone(),
+                    origin: who.clone(),
+                };
+                runtime.spawn_cursor(to, msg);
             }
         }
+        PeerMsg::CollabEnd { session_id, from } => {
+            runtime.run_session(session_id, |s, _| s.on_end(&from)).await;
+        }
+    }
+}
+
+type BoxFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+impl PeerRuntime {
+    /// Run `f` on a session and carry out what it asks for. False if there is
+    /// no such session.
+    pub async fn run_session<F>(&self, id: u64, f: F) -> bool
+    where
+        F: FnOnce(&mut CollabSession, std::time::Instant) -> Step,
+    {
+        let (step, host, file) = {
+            let mut cm = self.collab_mgr.lock().await;
+            let Some(s) = cm.get(id) else { return false };
+            let step = f(s, std::time::Instant::now());
+            let meta = (s.host_handle.clone(), s.file.clone());
+            cm.cleanup();
+            (step, meta.0, meta.1)
+        };
+        self.dispatch(id, host, file, step).await;
+        true
+    }
+
+    /// Send what a step asks for, and tell the editor what happened.
+    pub(crate) async fn dispatch(&self, id: u64, host: String, file: String, step: Step) {
+        let me = self.guild_state.lock().await.my_handle.clone();
+        let mut too_big = false;
+        for ev in step.events {
+            let msg = event_to_outgoing(id, &host, &file, ev);
+            // The editor link carries at most 1 MiB per message (escaping can
+            // double a text full of newlines): better to say so than to break it.
+            if matches!(msg, OutgoingMsg::CollabJoined { .. })
+                && serde_json::to_string(&msg).map(|j| j.len() > 1_000_000).unwrap_or(true)
+            {
+                too_big = true;
+                continue;
+            }
+            let _ = self.events.send(msg);
+        }
+        if too_big {
+            let _ = self.events.send(OutgoingMsg::CollabEnded {
+                session_id: id,
+                peer: host.clone(),
+                reason: "the shared document is too large for the editor link".into(),
+            });
+            tokio::spawn(self.end_session(id));
+        }
+        for send in step.sends {
+            let rt = self.clone();
+            let from = me.clone();
+            tokio::spawn(async move {
+                // numbered messages tolerate any arrival order, so each travels on its own
+                let msg = PeerMsg::CollabStream { session_id: id, from, seq: send.seq, body: send.body };
+                let mut result = rt.send_to_handle(&send.to, msg.clone()).await;
+                if result.is_err() {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    result = rt.send_to_handle(&send.to, msg).await;
+                }
+                if let Err(e) = result {
+                    eprintln!("forge-net: could not reach {} for session {}: {}", send.to, id, e);
+                    rt.send_failed(id, send.to).await;
+                }
+            });
+        }
+        for to in step.end_notify {
+            let rt = self.clone();
+            let from = me.clone();
+            tokio::spawn(async move {
+                let _ = rt.send_to_handle(&to, PeerMsg::CollabEnd { session_id: id, from }).await;
+            });
+        }
+    }
+
+    /// A numbered message could not be delivered: that person is out of the
+    /// session (or, for a member, the session is over).
+    fn send_failed(&self, id: u64, to: String) -> BoxFuture {
+        let rt = self.clone();
+        Box::pin(async move {
+            rt.run_session(id, |s, _| s.on_send_failed(&to)).await;
+        })
+    }
+
+    /// End our side of a session (boxed: dispatch and run_session call each other).
+    fn end_session(&self, id: u64) -> BoxFuture {
+        let rt = self.clone();
+        Box::pin(async move {
+            rt.run_session(id, |s, _| s.end_local()).await;
+        })
+    }
+
+    pub(crate) fn tell_ended(&self, id: u64, peer: &str) {
+        let rt = self.clone();
+        let peer = peer.to_string();
+        tokio::spawn(async move {
+            let me = rt.guild_state.lock().await.my_handle.clone();
+            let _ = rt.send_to_handle(&peer, PeerMsg::CollabEnd { session_id: id, from: me }).await;
+        });
+    }
+
+    /// Best effort; a lost cursor update does not matter.
+    pub(crate) fn spawn_cursor(&self, to: String, mut msg: PeerMsg) {
+        let rt = self.clone();
+        tokio::spawn(async move {
+            if let PeerMsg::Cursor { from, .. } = &mut msg {
+                *from = rt.guild_state.lock().await.my_handle.clone();
+            }
+            let _ = rt.send_to_handle(&to, msg).await;
+        });
+    }
+
+    /// Tell every open session that `peer` has gone silent.
+    pub(crate) async fn peers_went_offline(&self, gone: &[String]) {
+        let ids = self.collab_mgr.lock().await.open_ids();
+        for id in ids {
+            for handle in gone {
+                let h = handle.clone();
+                self.run_session(id, move |s, _| s.on_peer_offline(&h)).await;
+            }
+        }
+    }
+
+    /// Drop people whose stream has a gap that never closed. Call every second or two.
+    pub(crate) async fn check_collab_stalls(&self) {
+        let ids = self.collab_mgr.lock().await.open_ids();
+        for id in ids {
+            self.run_session(id, |s, now| s.check_stalls(now)).await;
+        }
+    }
+}
+
+fn event_to_outgoing(id: u64, host: &str, file: &str, ev: Event) -> OutgoingMsg {
+    match ev {
+        Event::Joined { text } => OutgoingMsg::CollabJoined {
+            session_id: id,
+            host: host.to_string(),
+            file: file.to_string(),
+            text,
+        },
+        Event::Remote { id: edit_id, origin, pos, is_insert, len, text } => OutgoingMsg::CrdtRemote {
+            session_id: id,
+            op_json: serde_json::json!({
+                "id": edit_id, "pos": pos, "is_insert": is_insert, "text_len": len, "text": text,
+                "origin": origin,
+            })
+            .to_string(),
+        },
+        Event::Ack { ack, from_id } => OutgoingMsg::CollabAck { session_id: id, ack, from_id },
+        Event::Roster { members } => OutgoingMsg::CollabRoster { session_id: id, members },
+        Event::MemberJoined { handle } => OutgoingMsg::CollabAccepted { session_id: id, peer: handle },
+        Event::MemberLeft { handle, reason } => {
+            OutgoingMsg::CollabMemberLeft { session_id: id, peer: handle, reason }
+        }
+        Event::Declined { handle } => OutgoingMsg::CollabDeclined { session_id: id, peer: handle },
+        Event::Ended { reason } => OutgoingMsg::CollabEnded { session_id: id, peer: host.to_string(), reason },
     }
 }
 

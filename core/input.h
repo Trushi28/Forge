@@ -2,6 +2,7 @@
 #define FORGE_INPUT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 /* ── Control keys (ASCII) ────────────────────────────────────── */
 enum KeyCode {
@@ -64,6 +65,8 @@ enum KeyCode {
   KEY_MOUSE_SCROLL_UP,
   KEY_MOUSE_SCROLL_DOWN,
   KEY_ALT_MOUSE_LEFT = 1205,
+  KEY_MOUSE_DRAG = 1206,     /* left button held while moving */
+  KEY_MOUSE_UP = 1207,       /* left button released */
 
   /* ── Alt / Shift modified keys ─────────────────────────── */
   KEY_ALT_UP = 1210,
@@ -114,6 +117,16 @@ void input_disable_focus_events(void);
 /* Treat byte 8 as Backspace (set from the terminal's VERASE). */
 void input_set_erase_is_ctrl_h(bool on);
 int input_parse_bytes(const unsigned char *bytes, int len, int *used);
+
+/* Parse a key name used in [keys] ("Ctrl+S", "Alt+M", "Alt+Shift+M", "F5",
+   "Alt+Up", "Ctrl+PageDown", ...; modifiers and names are case-insensitive).
+   Returns the key code, or 0 and a message in err for a key a terminal can't
+   deliver on its own (Ctrl+Shift+letter, Ctrl+I = Tab, Ctrl+M = Enter, ...). */
+int input_parse_key_name(const char *name, char *err, size_t errsz);
+
+/* Wait at most `ms` (1..99) for a key instead of the usual 100 ms, so the
+   editor can keep a background job (a time-sliced parse) moving. 0 = default. */
+void input_set_idle_ms(int ms);
 
 /* Returns a KeyCode, ASCII value, or KEY_UNICODE_BASE + Unicode scalar.
    Returns 0 on timeout (100 ms). */

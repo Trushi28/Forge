@@ -5,6 +5,8 @@ SRCDIR  = core
 BUILDDIR = build
 TESTDIR = tests
 TARGET  = forge
+PREFIX  ?= /usr/local
+DESTDIR ?=
 
 # ── Optional libgit2 support ──────────────────────────────────
 # Auto-detected with pkg-config (needs the libgit2 *headers*: libgit2-dev /
@@ -42,6 +44,13 @@ endif
 endif
 
 SRCS = $(SRCDIR)/arena.c      \
+       $(SRCDIR)/panes.c      \
+       $(SRCDIR)/pluginmgr.c  \
+       $(SRCDIR)/session.c    \
+       $(SRCDIR)/netjson.c    \
+       $(SRCDIR)/collab.c     \
+       $(SRCDIR)/guildui.c    \
+       $(SRCDIR)/lspui.c      \
        $(SRCDIR)/clipboard.c  \
        $(SRCDIR)/syntax.c     \
        $(SRCDIR)/utf8.c       \
@@ -75,10 +84,13 @@ SRCS = $(SRCDIR)/arena.c      \
 
 OBJS = $(patsubst $(SRCDIR)/%.c,$(BUILDDIR)/%.o,$(SRCS))
 
-# Objects needed for tests (everything except main.o)
-TEST_OBJS = $(filter-out $(BUILDDIR)/main.o,$(OBJS))
+# Files that work on the whole editor (they need main.c's global state) stay out of the tests
+EDITOR_ONLY = $(SRCDIR)/main.c $(SRCDIR)/collab.c $(SRCDIR)/guildui.c $(SRCDIR)/lspui.c
 
-.PHONY: all clean debug net plugins test fuzz gittest FORCE
+# Objects needed for tests (everything except those)
+TEST_OBJS = $(filter-out $(patsubst $(SRCDIR)/%.c,$(BUILDDIR)/%.o,$(EDITOR_ONLY)),$(OBJS))
+
+.PHONY: all clean debug net plugins test fuzz gittest bench install uninstall FORCE
 
 all: $(BUILDDIR) $(TARGET)
 
@@ -113,6 +125,35 @@ plugins: $(BUILDDIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -o $(BUILDDIR)/autopairs.forge-plugin plugins/autopairs.c
 	$(CC) -std=c11 -O2 -Wall -Wextra -o $(BUILDDIR)/statusbar.forge-plugin plugins/statusbar.c
 	$(CC) -std=c11 -O2 -Wall -Wextra -o $(BUILDDIR)/hello_worker.forge-plugin plugins/hello_worker.c
+	@# installable packages: forge plugin install build/packages/<name>
+	@for p in autopairs statusbar hello_worker; do \
+	  n=$$(sed -n 's/^name = "\(.*\)"/\1/p' plugins/manifests/$$p.toml); \
+	  mkdir -p $(BUILDDIR)/packages/$$n && \
+	  cp plugins/manifests/$$p.toml $(BUILDDIR)/packages/$$n/forge-plugin.toml && \
+	  cp $(BUILDDIR)/$$p.forge-plugin $(BUILDDIR)/packages/$$n/; \
+	done
+
+# ── Install ───────────────────────────────────────────────────
+#   make install                      to /usr/local
+#   make install PREFIX=/usr DESTDIR=/tmp/pkg    for packagers
+# forge-net (collaboration) is installed next to forge when cargo is there to
+# build it (or net/target/release/forge-net already exists); forge finds it next
+# to itself. The bundled plugins go to share/forge/plugins/<name>, ready for
+# `forge plugin install <that folder>`.
+install: all plugins
+	@if command -v cargo >/dev/null 2>&1; then (cd net && cargo build --release); fi
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/forge/plugins \
+	  $(DESTDIR)$(PREFIX)/share/doc/forge
+	install -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/forge
+	@if [ -x net/target/release/forge-net ]; then \
+	  install -m 755 net/target/release/forge-net $(DESTDIR)$(PREFIX)/bin/forge-net; \
+	else echo "note: forge-net not installed (no cargo; Guild is off until you build net/)"; fi
+	cp -r $(BUILDDIR)/packages/. $(DESTDIR)$(PREFIX)/share/forge/plugins/
+	install -m 644 README.md SECURITY.md CHANGELOG.md $(DESTDIR)$(PREFIX)/share/doc/forge/
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/forge $(DESTDIR)$(PREFIX)/bin/forge-net
+	rm -rf $(DESTDIR)$(PREFIX)/share/forge $(DESTDIR)$(PREFIX)/share/doc/forge
 
 # ── Test suite ────────────────────────────────────────────────
 test: $(BUILDDIR) $(TEST_OBJS)
@@ -136,9 +177,16 @@ fuzz: $(BUILDDIR)
 	    $(SRCDIR)/palette.c $(SRCDIR)/theme.c
 	$(BUILDDIR)/palette_test
 	$(CC) $(SAN) $(filter -D% -I%,$(CFLAGS)) -o $(BUILDDIR)/test_forge_san \
-	    $(TESTDIR)/test_main.c $(filter-out $(SRCDIR)/main.c,$(SRCS)) \
+	    $(TESTDIR)/test_main.c $(filter-out $(EDITOR_ONLY),$(SRCS)) \
 	    $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl
 	ASAN_OPTIONS=detect_leaks=1 $(BUILDDIR)/test_forge_san
+	$(CC) $(SAN) $(filter -D% -I%,$(CFLAGS)) -o $(BUILDDIR)/syntax_inc_test \
+	    $(TESTDIR)/test_syntax_incremental.c $(SRCDIR)/syntax.c $(TREE_SITTER_LDFLAGS)
+	$(BUILDDIR)/syntax_inc_test
+
+# ── Startup and typing latency in a pseudo-terminal (needs python3)
+bench: $(TARGET)
+	python3 $(TESTDIR)/bench_startup.py
 
 # ── libgit2 integration test (skips itself when libgit2 is off)
 gittest: $(BUILDDIR)

@@ -1,0 +1,7 @@
+name = "statusbar"
+version = "1.0.0"
+description = "Word count in the status bar"
+kind = "worker"
+entry = "statusbar.forge-plugin"
+min_forge = "0.2"
+permissions = ["read", "status"]

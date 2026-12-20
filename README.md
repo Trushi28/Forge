@@ -32,6 +32,16 @@ When `tree-sitter` and `tree-sitter-c` are discoverable through `pkg-config`, Fo
 
 `./build.sh` wraps the same steps with dependency checks (`./build.sh all`, `release`, `install`, `setup`).
 
+**Install.** `./build.sh install` puts `forge` and `forge-net` in `~/.local/bin`. For a system-wide or packaged install:
+
+```sh
+sudo make install                              # /usr/local/bin/forge, forge-net, share/forge/plugins/
+make install PREFIX=/usr DESTDIR=/tmp/pkg      # staging for a package
+sudo make uninstall
+```
+
+`forge-net` is built with cargo during `make install` when cargo is available; without it only the editor is installed and Guild stays off. The bundled plugins are installed under `share/forge/plugins/<name>`; enable one with `forge plugin install /usr/local/share/forge/plugins/autopairs`.
+
 ## Keys
 
 `F1` opens the full list, generated from the command palette so it always matches the build.
@@ -70,14 +80,13 @@ When `tree-sitter` and `tree-sitter-c` are discoverable through `pkg-config`, Fo
 | `Ctrl+B` | Git blame |
 | `Ctrl+G` | Guild panel |
 | `Ctrl+D` | Duplicate line |
-| `Ctrl+U` / `Ctrl+W` | Delete to line start / delete word (`Ctrl+W` focuses the other pane when split) |
-| `Ctrl+\\` | Toggle vertical split |
+| `Ctrl+U` / `Ctrl+W` | Delete to line start / delete word (`Ctrl+W` moves to the next pane when split) |
+| `Ctrl+\\` | Split into two panes side by side, or back to one |
 | `Ctrl+A` / `Ctrl+E` | Line start / end |
 | `Ctrl+←` / `Ctrl+→` | Word jump |
 | `Shift+arrows` | Select |
 | `Alt+click`, `Ctrl+Alt+↑/↓` | Add cursor (`Esc` clears) |
 | `Ctrl+PgUp` / `Ctrl+PgDn` | Switch buffers |
-| Optional modal mode (`[editor].modal = true`) | `i/a/I/A` insert, `Esc` normal, `h/j/k/l` move, `w/b` word jump, `0/$` line bounds, `gg/G` document bounds, `x` delete, `dd/yy` delete or yank line, `p/P` paste line register, `u` undo, `v/y/d` visual selection, `o/O` open line below/above |
 
 Enter keeps the indentation, indents after `{` `(` `[` (and `:` in Python and YAML), splits `{|}` onto three lines, and typing a closing bracket on a blank line lines it up with its block.
 
@@ -99,9 +108,42 @@ With word wrap on, long lines continue on rows marked `↪`. Up/Down, PageUp/Pag
 | `R` / `F5` | Refresh |
 | `Esc` / `Tab` | Back to the editor; `q` closes the explorer |
 
+### Editor panes
+
+The editor area is a tree of splits, up to six panes, side by side or stacked. Every pane has its own tab (buffer), cursor position and scroll; the same buffer can be open in several panes. All of this is in the palette (`Ctrl+P`) and can be bound to keys with `[keys]`:
+
+| Command | What it does |
+|---|---|
+| Split Right / Split Down | Split the pane you are in; the new pane shows the next buffer |
+| Close Pane | Close this pane (the buffer stays open); its neighbour takes the room |
+| Next Pane (`Ctrl+W`) | Cycle the keyboard through the panes |
+| Focus Pane Left / Right / Up / Down | Move to the neighbour in that direction, the one beside your cursor |
+| Swap Panes | Exchange this pane with the next one |
+| Pane Wider / Narrower / Taller / Shorter | Move the nearest divider by 5% |
+| Maximize Pane | Show only this pane; run it again to get the others back |
+| Toggle Split View (`Ctrl+\\`) | Two panes side by side, or back to one |
+
+Click in a pane to move there. Drag the divider between side-by-side panes with the mouse to resize them. A pane needs at least 20 columns by 4 rows; a split that would not fit is refused, and a terminal that becomes too small folds the panes back into one.
+
+*Save Layout* also stores the shape of the panes (`[ui] panes = "s50(t50(p,p),p)"`: `s` = side by side, `t` = stacked, the number is the percentage for the first part), as the default arrangement.
+
+**Sessions.** When you start `forge` with no file names (alone, or with a folder), it reopens what was open in that project last time: the tabs, the cursor in each file, the exact pane layout and which file each pane shows. It is written on exit to `~/.local/state/forge/sessions/` (or `$XDG_STATE_HOME/forge/sessions/`), one small file per project, never inside the project, so a cloned repository cannot make Forge open anything. Only existing regular files inside the project are restored, and a file that has since been deleted is skipped. `forge file.c` just edits that file and leaves the saved session alone. Turn it off with `[ui] restore_session = false`, or delete the file to forget one project.
+
+```toml
+[keys]
+"Alt+\\"       = "Split Right"
+"Alt+-"        = "Split Down"
+"Alt+0"        = "Close Pane"
+"Alt+Shift+H"  = "Focus Pane Left"
+"Alt+Shift+J"  = "Focus Pane Down"
+"Alt+Shift+K"  = "Focus Pane Up"
+"Alt+Shift+L"  = "Focus Pane Right"
+"Alt+Shift+M"  = "Maximize Pane"
+```
+
 ### Panels and layout
 
-Panels sit in four dock slots around the editor: `top`, `bottom`, `left` and `right`. A panel only takes space while it is open. The palette has *Move Panel* (left/right/top/bottom), *Grow Panel*, *Shrink Panel*, *Toggle Tab Bar*, the presets *Layout: Default*, *Layout: Minimal* and *Layout: IDE*, and *Save Layout*, which writes `~/.config/forge/layout.toml`. That file is read after `config.toml` and reloaded when it changes.
+Panels sit in four dock slots around the editor: `top`, `bottom`, `left` and `right`. A panel only takes space while it is open. The palette has *Move Panel* (left/right/top/bottom), *Grow Panel*, *Shrink Panel*, *Maximize Panel* (the focused panel takes all the room and the editor shrinks to its 20×4 minimum; run it again to restore), *Toggle Tab Bar*, the presets *Layout: Default*, *Layout: Minimal* and *Layout: IDE*, and *Save Layout*, which writes `~/.config/forge/layout.toml`. That file is read after `config.toml` and reloaded when it changes.
 
 Panels: `tabs`, `explorer`, `results` (project search), `references`, `diagnostics`, `timeline`, `guild`, `plugin` (filled by scripts and workers). Slots are carved in the order they are listed, so the first slot gets the full edge. The editor always keeps at least 20×4 cells, and panels that don't fit are skipped.
 
@@ -173,7 +215,6 @@ scrolloff  = 8
 wrap       = false        # soft-wrap long lines (Alt+Z toggles)
 trim_trailing_whitespace = false   # on save
 final_newline = false              # add a trailing newline on save
-modal      = false        # enable the basic normal/insert/visual modes
 theme      = "catppuccin"   # catppuccin | dracula | tokyo_night | gruvbox | solarized | light
 
 [lsp]
@@ -199,6 +240,21 @@ lsp = "pylsp"                  # or "off"
 trim_trailing_whitespace = true
 final_newline = true
 ```
+
+### Key bindings
+
+`[keys]` binds a key to any command from the palette (`Ctrl+P`), by its title. User bindings are checked first, ahead of ForgeScript `on_key` and the built-in keys, and `F1` lists them. `"none"` frees a built-in key so nothing happens when you press it.
+
+```toml
+[keys]
+"Alt+\\"      = "Toggle Split View"
+"Alt+="       = "Grow Panel"
+"Alt+-"       = "Shrink Panel"
+"F9"          = "Save Layout"
+"Ctrl+D"      = "none"            # stop Ctrl+D duplicating the line
+```
+
+Key names are `Ctrl+A`…`Ctrl+Z` (also `Ctrl+\\`, `Ctrl+]`, `Ctrl+/`), `Alt+<character>` (`Alt+Shift+M` for a capital), `F1`…`F12`, and `Alt+Up`, `Alt+Down`, `Alt+Enter`, `Ctrl+PageUp`, `Ctrl+PageDown`, `Ctrl+Left`, `Ctrl+Right`, `Shift+Tab`. Terminals cannot tell some keys apart, so these are refused with a message: `Ctrl+Shift+<letter>`, `Ctrl+Alt+<letter>`, and `Ctrl+I`, `Ctrl+M`, `Ctrl+H` (they are Tab, Enter and Backspace). A plain letter cannot be bound, because it would stop you typing it. An unknown command is reported in the status bar when you press the key and when the file loads.
 
 `[lang.*]` values override `[editor]` for that language. `formatter = "lsp"` formats with the language server instead of a command. Without a formatter, `Alt+Shift+F` uses the server if it can format. Built-in formatter defaults: `clang-format` (C, C++), `black` (Python), `rustfmt`, `gofmt`. Makefiles always indent with tabs.
 
@@ -279,7 +335,46 @@ Events: `save`, `open`, `close`, `keypress` (typed characters) and `response`. A
 
 Edits may carry the `seq` of the event they answer; the editor drops them if you typed or moved since, so a slow worker never inserts text in the wrong place. Control characters are removed from anything shown on screen. Protocol 2 workers (`notify`, `insert`) keep working. Responses over 4 KiB or invalid output stop the worker; a slow worker drops events rather than blocking the editor.
 
-Bundled workers, built by `make plugins` into `build/` (copy the `.forge-plugin` files into `~/.config/forge/plugins/`), or one at a time with `./forge plugin build plugins/<name>.c`:
+### Managing plugins
+
+Worker plugins can be installed, listed and switched on and off from the command line. A managed plugin is a folder with a manifest and its worker:
+
+```toml
+# forge-plugin.toml
+name        = "autopairs"            # lowercase letters, digits, - and _
+version     = "1.0.0"
+description = "Closes brackets and quotes"
+kind        = "worker"               # the only managed kind: sandboxed
+entry       = "autopairs.forge-plugin"
+min_forge   = "0.2"                  # optional
+permissions = ["edit"]               # edit, read, open, status, panel
+```
+
+```
+make plugins                                  # builds build/packages/<name>/ for the bundled workers
+forge plugin install build/packages/autopairs # copies it in, disabled
+forge plugin info    autopairs                # what it asks for, in plain words
+forge plugin enable  autopairs                # shows the permissions and asks; --yes skips the question
+forge plugin list
+forge plugin disable autopairs
+forge plugin remove  autopairs
+```
+
+Installing never enables. `enable` prints every permission the manifest asks for and, without a terminal, refuses unless you pass `--yes`. Local folders only: Forge does not download anything. The state lives in `~/.config/forge/plugins.toml`. A running Forge notices a change within a second and starts or stops the worker; nothing needs restarting. The sandbox above still applies, and `[plugins] allow_workers = true` is still required (reading text also needs `allow_read = true`).
+
+The manifest is enforced, not advisory. A managed worker that sends an action it did not ask for (an `insert` with only `status`, say) has that action dropped and the status bar says which permission is missing:
+
+| Permission | Allows actions |
+|---|---|
+| `edit` | `insert`, `replace_selection`, `delete`, `goto` |
+| `read` | `request` |
+| `open` | `open_file` |
+| `status` | `notify`, `set_status` |
+| `panel` | `render_widget` |
+
+A bad manifest (unknown key or permission, path in `entry`, missing `permissions`) is rejected by `install` with the line at fault. Loose `*.forge-plugin` files without a manifest keep working exactly as before, as "legacy" workers with no permission limits; `forge plugin list` marks them. ForgeScript stays a file in `scripts/`, and native `.so` plugins stay opt-in and unmanaged.
+
+Bundled workers, built by `make plugins` into `build/` (or one at a time with `./forge plugin build plugins/<name>.c`):
 
 - `autopairs` closes brackets and quotes, and steps over a closer you type yourself.
 - `statusbar` shows the word count (needs `allow_read`).
@@ -308,17 +403,18 @@ port   = 9876     # TCP port for peers (default 9876)
 - **Presence:** the guild panel (`Ctrl+G`) lists peers as online (`●`) once they have been heard from, and offline (`○`) after 100 s of silence; the status bar says when either changes. Heartbeats go out every 30 s.
 - **Chat:** `:chat <text>` to everyone, `:dm <peer> <text>` to one person. The panel keeps the latest messages, and the last 100 are replayed when the editor reconnects to a running `forge-net`.
 - **Commands** (type them in `Ctrl+P`; `:` followed by digits still goes to a line): `:ping`, `:share`, `:grab <peer> <file>`, `:drop <file>`.
-- **Limits:** shared files and collab buffers are capped at 700 KB.
+- **Limits:** shared files and collab buffers are capped at 700 KB; a co-editing session holds at most 8 people (the host and 7 guests).
 
 ### Co-editing
 
-`:collab <peer>` offers the current buffer. The peer sees the request in the status bar and answers with `:collab_accept` (the text opens in a tab named *collab · <peer>*) or `:collab_decline`; a busy editor declines automatically. While a session runs:
+`:collab <peer>` offers the current buffer. The peer sees the request in the status bar and answers with `:collab_accept` (the text opens in a tab named *collab · <host>*) or `:collab_decline`; a busy editor declines automatically. Run `:collab <peer>` again while the session is running to bring in more people, up to 8 in all. A late joiner gets the document as it is now. While a session runs:
 
+- **The host relays.** The person who started the session applies every edit and passes it on, in order. Guests talk only to the host, so they don't need to trust each other, only the host. If the host ends the session or goes offline, it ends for everyone; there is no host hand-over.
 - Edits travel as CRDT operations, so simultaneous typing converges. Positions are converted between the editor's byte offsets and the CRDT's characters, so non-ASCII text is safe. Single edits over 512 bytes (a big paste or replace) are refused while co-editing.
-- Each side sees the other's cursor as a block in that person's profile color.
+- Everyone's cursor shows as a block in that person's profile color. The Guild panel (`Ctrl+G`) lists who is in the session, each with their cursor color.
 - `Ctrl+Z` undoes your own edits. It stops at a collaborator's edit, because older history no longer lines up with the text.
 - Only the shared buffer takes part; switching to another tab keeps working, and remote edits still land in the shared one.
-- `:collab_end` ends it for both sides. Closing the shared buffer, losing the connection to `forge-net`, or the peer going offline ends it too, and the editor says why.
+- A guest leaves with `:collab_end`; the others carry on. The host's `:collab_end` ends it for everyone. Closing the shared buffer, losing the connection to `forge-net`, or the host going offline ends it too, and the editor says why. A guest who stops answering or breaks the protocol is dropped by the host, and the others are told.
 
 **Remote peers.** Set `FORGE_RENDEZVOUS_URL` (a `wss://` signaling broker) before `forge-net` starts. ICE uses
 `FORGE_STUN_SERVERS`, and optionally `FORGE_TURN_URL` / `FORGE_TURN_USERNAME` / `FORGE_TURN_CREDENTIAL`.
@@ -332,7 +428,7 @@ See [SECURITY.md](SECURITY.md) for the current trust model, hardening notes, and
 - Unicode editing uses grapheme boundaries for cursor movement and deletion. Full UAX #29 behavior and Unicode word classes use optional utf8proc; the built-in fallback covers common combining marks, emoji ZWJ sequences, regional-indicator flags, and broad non-ASCII word ranges. Terminal font widths can still differ from Forge's estimate.
 - C and header files use the optional tree-sitter C grammar when installed; C++ and Rust, Python, JavaScript/TypeScript, Go, shell, JSON, TOML, and unknown files use the built-in tokenizer. Python triple-quoted strings and JavaScript template literals carry across lines. The tokenizer does not parse nested syntax or template interpolation.
 - Clipboard uses `wl-clipboard`, `xclip`, or `xsel`; paste is capped at 8 MiB and inserts at all active cursors. Replacing a visual selection is single-cursor only. Large pastes are refused during Guild co-editing to avoid silently diverging peers.
-- Split view supports two buffers side by side. Open another tab, toggle with `Ctrl+\\`, switch focus with `Ctrl+W`, and use `Ctrl+PgUp` / `Ctrl+PgDn` to change the focused pane's buffer. Both panes can also show the same buffer; `[ui].split_ratio` adjusts the left pane from 25% to 75%. Optional modal editing includes basic line yank/delete and paste commands, but it is not a full Vim implementation.
+- Editor panes: up to six, side by side or stacked (see *Editor panes*). Only side-by-side dividers can be dragged with the mouse; stacked panes are resized with the Pane Taller / Shorter commands. Panes cannot float, and the editor area stays in the middle; panels dock around it, and *Maximize Panel* squeezes it to its minimum. A pane shows one buffer at a time (switch with `Ctrl+PgUp` / `Ctrl+PgDn`). `[ui].split_ratio` sets where the first side-by-side split starts (25 to 75). Forge has no Vim-style modal mode; an old `modal = true` is ignored with a warning. Rebind keys with `[keys]` instead.
 - Status bar fields can be reordered or hidden with `[ui.slots.statusbar].widgets`; supported fields are `filename`, `git_branch`, `lsp_status`, `cursor_pos`, `theme`, `encoding`, `line_count`, `scroll` (All/Top/Bot/NN%), `clock` (HH:MM) and `wrap`, up to 12 of them. Segments from scripts and plugins follow them. When the bar is too narrow, fields are dropped from the front. `mode_indicator` remains on the left beside the status message. Panels can be docked on any side (see *Panels and layout*), but there are no floating windows and a slot holds panels of one orientation. Older `[ui.slots.topbar]`, `bottombar` and `right_panel` sections still load and are mapped to `top`, `bottom` and `right`.
 
 ## Development
@@ -341,6 +437,7 @@ See [SECURITY.md](SECURITY.md) for the current trust model, hardening notes, and
 make test            # C unit tests
 make fuzz            # ASan/UBSan: piece-tree fuzz, IPC framing, LSP JSON, palette rendering
 make gittest         # libgit2 integration (WITH_GIT=1)
+make bench           # first-frame and keystroke latency in a pty (needs python3)
 (cd net && cargo test)
 ```
 

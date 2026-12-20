@@ -1,0 +1,7 @@
+name = "autopairs"
+version = "1.0.0"
+description = "Closes brackets and quotes, and steps over a closer you type"
+kind = "worker"
+entry = "autopairs.forge-plugin"
+min_forge = "0.2"
+permissions = ["edit"]

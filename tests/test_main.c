@@ -10,6 +10,10 @@
  */
 
 #include "../core/buffer.h"
+#include "../core/input.h"
+#include "../core/panes.h"
+#include "../core/pluginmgr.h"
+#include "../core/session.h"
 #include "../core/clipboard.h"
 #include "../core/undo.h"
 #include "../core/arena.h"
@@ -394,7 +398,7 @@ static void test_config_bottombar_visibility_is_independent(void) {
     write_temp_file(path, "[ui]\nsplit_ratio = 62\n[ui.slots.bottombar]\nvisible = false\n");
     ForgeConfig cfg;
     config_default(&cfg);
-    CHECK(!cfg.modal_editing, "modal editing should stay opt-in");
+    CHECK(!cfg.modal_ignored, "no modal warning by default");
     CHECK(cfg.git_timeline, "git timeline defaults should be enabled");
     CHECK(config_load(&cfg, path) == 0, "layout config should load");
     int bottom = layout_slot_index(cfg.slots, cfg.slot_count, "bottom");
@@ -437,9 +441,440 @@ static void test_config_bottombar_visibility_is_independent(void) {
 
     write_temp_file(path, "[editor]\nmodal = true\n");
     config_default(&cfg);
-    CHECK(config_load(&cfg, path) == 0, "modal config should load");
-    CHECK(cfg.modal_editing, "modal setting should be configurable");
+    CHECK(config_load(&cfg, path) == 0, "modal config should still load");
+    CHECK(cfg.modal_ignored, "old modal = true is remembered so the editor can warn");
     remove(path);
+}
+
+
+static void test_panes_split_close_and_layout(void) {
+    PaneTree t;
+    panes_init(&t);
+    ASSERT_EQ_INT(t.leaf_count, 1);
+    int right = panes_split(&t, 0, PANE_SIDE);
+    ASSERT_EQ_INT(right, 1);
+    int below = panes_split(&t, right, PANE_STACK);
+    ASSERT_EQ_INT(below, 2);
+    ASSERT_EQ_INT(t.leaf_count, 3);
+
+    PaneRect r[PANES_MAX];
+    PaneDivider d[PANES_MAX];
+    int nd = 0;
+    Rect area = {1, 1, 101, 40};
+    CHECK(panes_layout(&t, area, r, d, &nd), "three panes fit in 101x40");
+    ASSERT_EQ_INT(nd, 1);
+    ASSERT_EQ_INT(r[0].rect.col, 1);
+    ASSERT_EQ_INT(r[0].rect.w, 50);                  /* (101-1) * 50% */
+    ASSERT_EQ_INT(d[0].col, 51);
+    ASSERT_EQ_INT(r[1].rect.col, 52);
+    ASSERT_EQ_INT(r[1].rect.w, 50);
+    ASSERT_EQ_INT(r[1].rect.h + r[2].rect.h, 40);    /* stacked: no divider row */
+    ASSERT_EQ_INT(r[2].rect.row, r[1].rect.row + r[1].rect.h);
+
+    /* neighbours follow the geometry */
+    ASSERT_EQ_INT(panes_neighbor(r, 0, PANE_RIGHT, 5), 1);
+    ASSERT_EQ_INT(panes_neighbor(r, 0, PANE_RIGHT, 35), 2);   /* the pane the cursor row faces */
+    ASSERT_EQ_INT(panes_neighbor(r, 2, PANE_LEFT, 35), 0);
+    ASSERT_EQ_INT(panes_neighbor(r, 1, PANE_DOWN, 60), 2);
+    ASSERT_EQ_INT(panes_neighbor(r, 2, PANE_UP, 60), 1);
+    ASSERT_EQ_INT(panes_neighbor(r, 0, PANE_LEFT, 5), -1);
+    ASSERT_EQ_INT(panes_neighbor(r, 0, PANE_UP, 5), -1);
+
+    /* too small for another column */
+    Rect narrow = {1, 1, 40, 40};
+    CHECK(!panes_layout(&t, narrow, r, d, &nd), "a side split does not fit in 40 columns");
+
+    CHECK(panes_close(&t, 1), "close a pane");
+    ASSERT_EQ_INT(t.leaf_count, 2);
+    CHECK(!panes_has(&t, 1), "closed pane is gone");
+    CHECK(panes_layout(&t, area, r, d, &nd), "two panes fit");
+    ASSERT_EQ_INT(r[2].rect.col, 52);                /* the sibling took the whole right side */
+    ASSERT_EQ_INT(r[2].rect.h, 40);
+    CHECK(panes_close(&t, 2), "close another");
+    CHECK(!panes_close(&t, 0), "the last pane cannot be closed");
+    /* the id of a closed pane is reused */
+    ASSERT_EQ_INT(panes_split(&t, 0, PANE_STACK), 1);
+}
+
+static void test_panes_limits_swap_resize_cycle(void) {
+    PaneTree t;
+    panes_init(&t);
+    for (int i = 1; i < PANES_MAX; i++) CHECK(panes_split(&t, i - 1, i % 2 ? PANE_SIDE : PANE_STACK) == i, "split up to the limit");
+    ASSERT_EQ_INT(panes_split(&t, 0, PANE_SIDE), -1);
+
+    panes_init(&t);
+    panes_split(&t, 0, PANE_SIDE);
+    CHECK(panes_swap(&t, 0, 1), "swap");
+    PaneRect r[PANES_MAX]; PaneDivider d[PANES_MAX]; int nd;
+    Rect area = {1, 1, 101, 20};
+    panes_layout(&t, area, r, d, &nd);
+    CHECK(r[1].rect.col < r[0].rect.col, "pane 1 is now on the left");
+
+    /* resize: moving the divider right grows the left pane */
+    ASSERT_EQ_INT(t.node[t.root].ratio, 50);
+    CHECK(panes_resize(&t, 1, PANE_RIGHT, 10), "resize right");
+    ASSERT_EQ_INT(t.node[t.root].ratio, 60);
+    CHECK(!panes_resize(&t, 1, PANE_DOWN, 10), "no stacked split to move");
+    for (int i = 0; i < 20; i++) panes_resize(&t, 1, PANE_RIGHT, 10);
+    ASSERT_EQ_INT(t.node[t.root].ratio, 90);          /* clamped */
+    CHECK(panes_layout(&t, area, r, d, &nd), "even at 90% both panes keep their minimum");
+    CHECK(r[0].rect.w >= PANES_MIN_W, "right pane keeps its minimum width");
+
+    /* grow: the pane on the left (id 1 after the swap) widens by moving the divider right */
+    panes_init(&t);
+    panes_split(&t, 0, PANE_SIDE);
+    CHECK(panes_grow(&t, 0, PANE_SIDE, 10), "grow the left pane");
+    ASSERT_EQ_INT(t.node[t.root].ratio, 60);
+    CHECK(panes_grow(&t, 1, PANE_SIDE, 10), "growing the right pane moves the divider back");
+    ASSERT_EQ_INT(t.node[t.root].ratio, 50);
+    CHECK(!panes_grow(&t, 0, PANE_STACK, 10), "no stacked split to change");
+    panes_swap(&t, 0, 1);
+    panes_resize(&t, 1, PANE_RIGHT, 10);
+    panes_resize(&t, 1, PANE_RIGHT, 10);
+    ASSERT_EQ_INT(panes_cycle(&t, 1, 1), 0);
+    ASSERT_EQ_INT(panes_cycle(&t, 0, 1), 1);
+    ASSERT_EQ_INT(panes_cycle(&t, 1, -1), 0);
+}
+
+static void test_panes_leaf_order_matches_string_numbering(void) {
+    PaneTree t;
+    panes_init(&t);
+    int b = panes_split(&t, 0, PANE_SIDE);       /* 0 | 1 */
+    int c = panes_split(&t, 0, PANE_STACK);      /* (0 over 2) | 1 */
+    int order[PANES_MAX];
+    ASSERT_EQ_INT(panes_leaf_order(&t, order), 3);
+    ASSERT_EQ_INT(order[0], 0);
+    ASSERT_EQ_INT(order[1], c);
+    ASSERT_EQ_INT(order[2], b);
+    /* after a round trip the ids are the positions, so order is 0,1,2 */
+    char text[96];
+    panes_to_string(&t, text, sizeof(text));
+    PaneTree u;
+    CHECK(panes_from_string(&u, text), "parse");
+    ASSERT_EQ_INT(panes_leaf_order(&u, order), 3);
+    ASSERT_EQ_INT(order[0], 0);
+    ASSERT_EQ_INT(order[1], 1);
+    ASSERT_EQ_INT(order[2], 2);
+}
+
+static void test_panes_string_round_trip(void) {
+    PaneTree t;
+    char buf[128];
+    panes_init(&t);
+    panes_to_string(&t, buf, sizeof(buf));
+    CHECK(!strcmp(buf, "p"), "single pane");
+    panes_split(&t, 0, PANE_SIDE);
+    panes_split(&t, 1, PANE_STACK);
+    panes_resize(&t, 1, PANE_DOWN, 10);
+    panes_to_string(&t, buf, sizeof(buf));
+    CHECK(!strcmp(buf, "s50(p,t60(p,p))"), "nested layout serializes");
+    PaneTree u;
+    CHECK(panes_from_string(&u, buf), "parses back");
+    ASSERT_EQ_INT(u.leaf_count, 3);
+    char again[128];
+    panes_to_string(&u, again, sizeof(again));
+    CHECK(!strcmp(buf, again), "round trip is stable");
+    const char *bad[] = {"", "x", "s50(p)", "s50(p,p", "s5(p,p)", "s95(p,p)", "t50(p,p)x",
+                         "s50(p,s50(p,s50(p,s50(p,s50(p,s50(p,p))))))", "s50(,)", "(p,p)"};
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        PaneTree keep = t;
+        CHECK(!panes_from_string(&keep, bad[i]), "garbage is refused");
+        CHECK(!memcmp(&keep, &t, sizeof(t)), "a refused string leaves the tree alone");
+    }
+}
+
+
+static const char *good_manifest =
+    "# an example\n"
+    "name = \"autopairs\"\n"
+    "version = \"1.2.0\"\n"
+    "description = \"Close brackets and quotes\"\n"
+    "kind = \"worker\"\n"
+    "entry = \"autopairs.forge-plugin\"\n"
+    "min_forge = \"0.2\"\n"
+    "permissions = [\"edit\", \"status\"]   # nothing else\n";
+
+static void test_plugin_manifest_parse(void) {
+    PluginInfo pi;
+    char err[300];
+    CHECK(plugin_manifest_parse(good_manifest, &pi, err, sizeof(err)), "a good manifest parses");
+    CHECK(!strcmp(pi.name, "autopairs") && !strcmp(pi.version, "1.2.0"), "name and version");
+    CHECK(pi.perms == (PLUGIN_PERM_EDIT | PLUGIN_PERM_STATUS), "permissions are exactly edit + status");
+    char names[64];
+    plugin_perm_names(pi.perms, names, sizeof(names));
+    CHECK(!strcmp(names, "edit, status"), "permission names");
+    CHECK(pi.managed, "managed flag");
+
+    const char *bad[][2] = {
+        {"name = \"a\"\nversion = \"1\"\nkind = \"worker\"\nentry = \"x\"\n", "permissions is missing"},
+        {"name = \"A b\"\nversion = \"1\"\nkind = \"worker\"\nentry = \"x\"\npermissions = []\n", "name must be"},
+        {"name = \"a\"\nversion = \"1\"\nkind = \"native\"\nentry = \"x\"\npermissions = []\n", "kind must be"},
+        {"name = \"a\"\nversion = \"1\"\nkind = \"script\"\nentry = \"x\"\npermissions = []\n", "kind must be"},
+        {"name = \"a\"\nversion = \"1\"\nkind = \"worker\"\nentry = \"../x\"\npermissions = []\n", "entry must be"},
+        {"name = \"a\"\nversion = \"1\"\nkind = \"worker\"\nentry = \"d/x\"\npermissions = []\n", "entry must be"},
+        {"name = \"a\"\nversion = \"1\"\nkind = \"worker\"\nentry = \".hidden\"\npermissions = []\n", "entry must be"},
+        {"name = \"a\"\nversion = \"1\"\nkind = \"worker\"\nentry = \"x\"\npermissions = [\"network\"]\n", "unknown permission"},
+        {"name = \"a\"\nversion = \"1\"\nkind = \"worker\"\nentry = \"x\"\npermissions = []\nextra = \"1\"\n", "unknown key"},
+        {"name = a\n", "quoted string"},
+        {"just words\n", "expected key"},
+        {"", "name must be"},
+    };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        CHECK(!plugin_manifest_parse(bad[i][0], &pi, err, sizeof(err)), "bad manifest is refused");
+        CHECK(strstr(err, bad[i][1]) != NULL, "and says why");
+    }
+    char longname[400];
+    snprintf(longname, sizeof(longname), "name = \"%0100d\"\nversion = \"1\"\nkind = \"worker\"\nentry = \"x\"\npermissions = []\n", 7);
+    CHECK(!plugin_manifest_parse(longname, &pi, err, sizeof(err)), "an over-long field is refused, not cut");
+
+    CHECK(plugin_name_valid("my-plugin_2") && !plugin_name_valid("My") && !plugin_name_valid("a/b") &&
+          !plugin_name_valid("") && !plugin_name_valid("-x") && !plugin_name_valid(".."), "name rules");
+    CHECK(plugin_perm_for_action("insert") == PLUGIN_PERM_EDIT, "insert needs edit");
+    CHECK(plugin_perm_for_action("goto") == PLUGIN_PERM_EDIT, "goto needs edit");
+    CHECK(plugin_perm_for_action("request") == PLUGIN_PERM_READ, "request needs read");
+    CHECK(plugin_perm_for_action("open_file") == PLUGIN_PERM_OPEN, "open_file needs open");
+    CHECK(plugin_perm_for_action("render_widget") == PLUGIN_PERM_PANEL, "widget needs panel");
+    CHECK(plugin_perm_for_action("notify") == PLUGIN_PERM_STATUS, "notify needs status");
+    CHECK(plugin_perm_for_action("set_status") == PLUGIN_PERM_STATUS, "set_status needs status");
+    ASSERT_EQ_INT((int)plugin_perm_for_action("format_disk"), 0);
+    CHECK(plugin_version_at_least("0.2.0", "0.2") && plugin_version_at_least("1.0", "0.9.9") &&
+          !plugin_version_at_least("0.2.0", "0.3") && plugin_version_at_least("0.2.0", "0.2.0") &&
+          !plugin_version_at_least("0.2", "0.2.1"), "version comparison");
+}
+
+static void test_plugin_manifest_fuzz(void) {
+    unsigned seed = 12345;
+    size_t base_len = strlen(good_manifest);
+    int accepted = 0;
+    for (int i = 0; i < 20000; i++) {
+        char buf[600];
+        memcpy(buf, good_manifest, base_len + 1);
+        size_t len = base_len;
+        int edits = 1 + (int)(seed % 4);
+        for (int k = 0; k < edits; k++) {
+            seed = seed * 1103515245u + 12345u;
+            size_t pos = (seed >> 8) % (len + 1);
+            seed = seed * 1103515245u + 12345u;
+            switch ((seed >> 8) % 4) {
+            case 0: if (len) { buf[pos % len] = (char)(seed >> 16); } break;
+            case 1: if (len + 1 < sizeof(buf)) { memmove(buf + pos + 1, buf + pos, len - pos + 1); buf[pos] = "\"=[],\n#/\\ a1"[(seed >> 16) % 13]; len++; } break;
+            case 2: if (len && pos < len) { memmove(buf + pos, buf + pos + 1, len - pos); len--; } break;
+            default: len = pos; buf[len] = '\0'; break;
+            }
+            buf[len] = '\0';
+        }
+        PluginInfo pi;
+        char err[300];
+        if (plugin_manifest_parse(buf, &pi, err, sizeof(err))) {
+            accepted++;
+            if (!plugin_name_valid(pi.name) || strchr(pi.entry, '/') || pi.entry[0] == '.' ||
+                strcmp(pi.kind, "worker") != 0 || (pi.perms & ~PLUGIN_PERM_ALL)) {
+                CHECK(false, "an accepted manifest broke its own rules");
+                return;
+            }
+        } else if (!err[0]) {
+            CHECK(false, "a refusal must explain itself");
+            return;
+        }
+    }
+    CHECK(accepted > 0, "some mutations stay valid");
+}
+
+static void test_session_round_trip_and_safety(void) {
+    CHECK(session_path_inside("/home/u/proj", "/home/u/proj/a.c"), "file inside");
+    CHECK(session_path_inside("/home/u/proj/", "/home/u/proj/sub/a.c"), "trailing slash on root");
+    CHECK(!session_path_inside("/home/u/proj", "/home/u/proj2/a.c"), "sibling with the same prefix is outside");
+    CHECK(!session_path_inside("/home/u/proj", "/home/u/proj/../x"), "dot-dot is refused");
+    CHECK(!session_path_inside("/home/u/proj", "/etc/passwd"), "elsewhere is outside");
+    CHECK(!session_path_inside("/home/u/proj", "a.c"), "relative paths are refused");
+    CHECK(session_path_storable("/a/b c.txt") && !session_path_storable("/a/\"b") &&
+          !session_path_storable("/a/b\\c") && !session_path_storable("/a/b\nc") && !session_path_storable(""),
+          "storable paths");
+
+    char dir[] = "/tmp/forge-session-XXXXXX";
+    assert(mkdtemp(dir));
+    char file[300];
+    snprintf(file, sizeof(file), "%s/state/s.toml", dir);
+    Session s;
+    memset(&s, 0, sizeof(s));
+    snprintf(s.root, sizeof(s.root), "/home/u/proj");
+    s.file_count = 3;
+    snprintf(s.files[0], SESSION_PATH_MAX, "/home/u/proj/a.c");
+    snprintf(s.files[1], SESSION_PATH_MAX, "/home/u/proj/dir with space/b.h");
+    snprintf(s.files[2], SESSION_PATH_MAX, "/home/u/proj/c.rs");
+    s.line[1] = 41; s.col[1] = 7; s.line[2] = 3;
+    s.active = 1; s.active_pane = 2;
+    for (int i = 0; i < SESSION_MAX_PANES; i++) s.pane_file[i] = -1;
+    s.pane_file[0] = 0; s.pane_file[2] = 1;
+    snprintf(s.pane_shape, sizeof(s.pane_shape), "s50(p,t50(p,p))");
+    CHECK(session_save_to(file, &s), "save creates the folder and the file");
+    struct stat st;
+    CHECK(stat(file, &st) == 0 && (st.st_mode & 077) == 0, "the file is private");
+
+    Session r;
+    CHECK(session_load_from(file, "/home/u/proj", &r), "load");
+    ASSERT_EQ_INT(r.file_count, 3);
+    ASSERT_EQ_STR(r.files[1], "/home/u/proj/dir with space/b.h");
+    ASSERT_EQ_INT(r.line[1], 41);
+    ASSERT_EQ_INT(r.col[1], 7);
+    ASSERT_EQ_INT(r.active, 1);
+    ASSERT_EQ_INT(r.active_pane, 2);
+    ASSERT_EQ_INT(r.pane_file[0], 0);
+    ASSERT_EQ_INT(r.pane_file[1], -1);
+    ASSERT_EQ_INT(r.pane_file[2], 1);
+    ASSERT_EQ_STR(r.pane_shape, "s50(p,t50(p,p))");
+    CHECK(!session_load_from(file, "/home/u/other", &r), "a session for another folder is not used");
+
+    /* hostile or damaged files never produce out-of-range indexes */
+    FILE *f = fopen(file, "w");
+    assert(f);
+    fputs("root = \"/home/u/proj\"\nfiles = [\"/home/u/proj/a\", \"/home/u/proj/b\"]\ncursors = [\"-5:3\", \"x\"]\n"
+          "active = 99\nactive_pane = -4\npane_files = [7, -9, 1, 1, 1, 1, 1, 1]\n", f);
+    fclose(f);
+    CHECK(session_load_from(file, "/home/u/proj", &r), "damaged values still load");
+    CHECK(r.active == 0 && r.active_pane == 0, "active falls back");
+    CHECK(r.pane_file[0] == -1 && r.pane_file[1] == -1 && r.pane_file[2] == 1, "pane files are range checked");
+    CHECK(r.line[0] == 0 && r.line[1] == 0, "bad cursors become 0:0");
+
+    unsigned seed = 99;
+    for (int i = 0; i < 3000; i++) {
+        char junk[300];
+        for (size_t k = 0; k < sizeof(junk) - 1; k++) {
+            seed = seed * 1103515245u + 12345u;
+            junk[k] = "\n =[]\",\\#abc01-9"[(seed >> 8) % 17];
+        }
+        junk[sizeof(junk) - 1] = '\0';
+        f = fopen(file, "w");
+        fputs("root = \"/home/u/proj\"\nfiles = [\"/home/u/proj/a\"]\n", f);
+        fputs(junk, f);
+        fclose(f);
+        if (session_load_from(file, "/home/u/proj", &r)) {
+            CHECK(r.file_count >= 0 && r.file_count <= SESSION_MAX_FILES && r.active >= 0 &&
+                  r.active < r.file_count && r.active_pane >= 0 && r.active_pane < SESSION_MAX_PANES,
+                  "loaded session is in range");
+            for (int k = 0; k < SESSION_MAX_PANES; k++)
+                CHECK(r.pane_file[k] >= -1 && r.pane_file[k] < r.file_count, "pane file in range");
+        }
+    }
+    char cmd[400];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    (void)system(cmd);
+}
+
+static void write_file_mode(const char *path, const char *text, mode_t mode) {
+    FILE *f = fopen(path, "w");
+    assert(f);
+    fputs(text, f);
+    fclose(f);
+    chmod(path, mode);
+}
+
+static void test_plugin_manager_install_enable_remove(void) {
+    char root[] = "/tmp/forge-pm-XXXXXX";
+    assert(mkdtemp(root));
+    char plugins[300], src[300], path[600], msg[400];
+    snprintf(plugins, sizeof(plugins), "%s/forge/plugins", root);
+    snprintf(src, sizeof(src), "%s/src", root);
+    mkdir(src, 0700);
+    snprintf(path, sizeof(path), "%s/forge-plugin.toml", src);
+    write_file_mode(path, good_manifest, 0644);
+
+    CHECK(!pluginmgr_install(plugins, src, msg, sizeof(msg)) && strstr(msg, "entry"), "missing entry refused");
+    snprintf(path, sizeof(path), "%s/autopairs.forge-plugin", src);
+    write_file_mode(path, "#!/bin/sh\ncat >/dev/null\n", 0600);
+    CHECK(pluginmgr_install(plugins, src, msg, sizeof(msg)), "install");
+    CHECK(strstr(msg, "disabled") != NULL, "installs disabled");
+    CHECK(!pluginmgr_install(plugins, src, msg, sizeof(msg)) && strstr(msg, "already installed"), "no silent overwrite");
+
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/autopairs/autopairs.forge-plugin", plugins);
+    CHECK(stat(path, &st) == 0 && (st.st_mode & 0100), "the worker is installed executable");
+
+    PluginInfo list[8];
+    int n = pluginmgr_scan(plugins, list, 8);
+    ASSERT_EQ_INT(n, 1);
+    CHECK(list[0].managed && !list[0].enabled, "listed, disabled");
+    ASSERT_EQ_INT(pluginmgr_enabled_workers(plugins, list, 8), 0);
+
+    CHECK(!pluginmgr_set_enabled(plugins, "nope", true, msg, sizeof(msg)), "unknown plugin cannot be enabled");
+    CHECK(!pluginmgr_set_enabled(plugins, "../etc", true, msg, sizeof(msg)), "path-like name refused");
+    CHECK(pluginmgr_set_enabled(plugins, "autopairs", true, msg, sizeof(msg)), "enable");
+    ASSERT_EQ_INT(pluginmgr_enabled_workers(plugins, list, 8), 1);
+    CHECK(list[0].perms == (PLUGIN_PERM_EDIT | PLUGIN_PERM_STATUS), "enabled plugin keeps its permissions");
+    CHECK(strstr(list[0].entry_path, "autopairs/autopairs.forge-plugin") != NULL, "entry path");
+    CHECK(pluginmgr_set_enabled(plugins, "autopairs", true, msg, sizeof(msg)), "enabling twice is harmless");
+    ASSERT_EQ_INT(pluginmgr_enabled_workers(plugins, list, 8), 1);
+
+    /* loose files stay as they were: legacy, unlimited */
+    snprintf(path, sizeof(path), "%s/old.forge-plugin", plugins);
+    write_file_mode(path, "#!/bin/sh\n", 0755);
+    n = pluginmgr_scan(plugins, list, 8);
+    ASSERT_EQ_INT(n, 2);
+    CHECK(!strcmp(list[1].name, "old") && !list[1].managed && list[1].perms == PLUGIN_PERM_ALL, "legacy worker has no limits");
+    ASSERT_EQ_INT(pluginmgr_enabled_workers(plugins, list, 8), 1);   /* legacy ones are not "managed enabled" */
+
+    CHECK(!pluginmgr_remove(plugins, "old", msg, sizeof(msg)), "loose files are not removed by the manager");
+    CHECK(pluginmgr_set_enabled(plugins, "autopairs", false, msg, sizeof(msg)), "disable");
+    ASSERT_EQ_INT(pluginmgr_enabled_workers(plugins, list, 8), 0);
+    pluginmgr_set_enabled(plugins, "autopairs", true, msg, sizeof(msg));
+    CHECK(pluginmgr_remove(plugins, "autopairs", msg, sizeof(msg)), "remove");
+    snprintf(path, sizeof(path), "%s/autopairs", plugins);
+    CHECK(stat(path, &st) != 0, "folder gone");
+    ASSERT_EQ_INT(pluginmgr_enabled_workers(plugins, list, 8), 0);
+    CHECK(pluginmgr_install(plugins, src, msg, sizeof(msg)), "reinstall after remove");
+    ASSERT_EQ_INT(pluginmgr_enabled_workers(plugins, list, 8), 0);   /* removal also cleared the enabled state */
+
+    /* tidy up */
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
+    (void)system(cmd);
+}
+
+static void test_key_names_parse(void) {
+    char err[200];
+    ASSERT_EQ_INT(input_parse_key_name("Ctrl+S", err, sizeof(err)), KEY_CTRL_S);
+    ASSERT_EQ_INT(input_parse_key_name("ctrl+s", err, sizeof(err)), KEY_CTRL_S);
+    ASSERT_EQ_INT(input_parse_key_name("Alt+m", err, sizeof(err)), KEY_ALT('m'));
+    ASSERT_EQ_INT(input_parse_key_name("Alt+Shift+m", err, sizeof(err)), KEY_ALT('M'));
+    ASSERT_EQ_INT(input_parse_key_name("Alt+\\", err, sizeof(err)), KEY_ALT('\\'));
+    ASSERT_EQ_INT(input_parse_key_name("Alt+-", err, sizeof(err)), KEY_ALT('-'));
+    ASSERT_EQ_INT(input_parse_key_name("F5", err, sizeof(err)), KEY_F5);
+    ASSERT_EQ_INT(input_parse_key_name("Alt+Up", err, sizeof(err)), KEY_ALT_UP);
+    ASSERT_EQ_INT(input_parse_key_name("Ctrl+PageDown", err, sizeof(err)), KEY_CTRL_PAGE_DOWN);
+    ASSERT_EQ_INT(input_parse_key_name("Ctrl+\\", err, sizeof(err)), KEY_CTRL_BACKSLASH);
+    /* A terminal can't deliver these, so they are refused with a reason. */
+    CHECK(input_parse_key_name("Ctrl+Shift+E", err, sizeof(err)) == 0 && err[0], "Ctrl+Shift+E refused");
+    CHECK(input_parse_key_name("Ctrl+I", err, sizeof(err)) == 0 && strstr(err, "Tab"), "Ctrl+I is Tab");
+    CHECK(input_parse_key_name("Ctrl+M", err, sizeof(err)) == 0 && strstr(err, "Enter"), "Ctrl+M is Enter");
+    CHECK(input_parse_key_name("Ctrl+H", err, sizeof(err)) == 0 && strstr(err, "Backspace"), "Ctrl+H is Backspace");
+    CHECK(input_parse_key_name("x", err, sizeof(err)) == 0, "a plain letter would stop typing");
+    CHECK(input_parse_key_name("F13", err, sizeof(err)) == 0, "F13 unsupported");
+    CHECK(input_parse_key_name("Hyper+Q", err, sizeof(err)) == 0, "unknown modifier refused");
+    CHECK(input_parse_key_name("", err, sizeof(err)) == 0, "empty refused");
+}
+
+static void test_config_keys_section(void) {
+    ForgeConfig cfg;
+    config_default(&cfg);
+    config_load_string(&cfg,
+        "[keys]\n"
+        "\"Alt+\\\\\" = \"Toggle Split View\"   # trailing comment\n"
+        "\"Alt+=\"   = \"Grow Panel\"\n"
+        "\"Ctrl+D\"  = \"none\"\n"
+        "\"Alt+-\"   = \"Shrink Panel\"\n"
+        "\"Alt+-\"   = \"Grow Panel\"\n");
+    ASSERT_EQ_INT(cfg.key_count, 4);
+    ASSERT_EQ_INT(cfg.keys[0].key, KEY_ALT('\\'));
+    CHECK(!strcmp(cfg.keys[0].command, "Toggle Split View"), "command kept, comment stripped");
+    ASSERT_EQ_INT(cfg.keys[1].key, KEY_ALT('='));
+    CHECK(!strcmp(cfg.keys[2].command, "none"), "none frees a key");
+    CHECK(!strcmp(cfg.keys[3].command, "Grow Panel"), "a later binding replaces an earlier one");
+    CHECK(cfg.load_warning[0] == '\0', "no warning for a good file");
+
+    config_default(&cfg);
+    config_load_string(&cfg, "[keys]\n\"Ctrl+Shift+E\" = \"Toggle Explorer\"\n\"Alt+Q\" = \"Record\"\n");
+    ASSERT_EQ_INT(cfg.key_count, 1);
+    CHECK(strstr(cfg.load_warning, "Ctrl+Shift"), "the refused key is reported");
 }
 
 static char worker_insert_result[1025];
@@ -902,6 +1337,16 @@ int main(void) {
     RUN_TEST(test_clipboard_normalizes_line_endings);
     RUN_TEST(test_optional_tree_sitter_c_highlights);
     RUN_TEST(test_config_bottombar_visibility_is_independent);
+    RUN_TEST(test_panes_split_close_and_layout);
+    RUN_TEST(test_panes_limits_swap_resize_cycle);
+    RUN_TEST(test_panes_string_round_trip);
+    RUN_TEST(test_panes_leaf_order_matches_string_numbering);
+    RUN_TEST(test_plugin_manifest_parse);
+    RUN_TEST(test_session_round_trip_and_safety);
+    RUN_TEST(test_plugin_manifest_fuzz);
+    RUN_TEST(test_plugin_manager_install_enable_remove);
+    RUN_TEST(test_key_names_parse);
+    RUN_TEST(test_config_keys_section);
     RUN_TEST(test_plugin_worker_event_and_notify);
     RUN_TEST(test_buffer_total_len);
     RUN_TEST(test_buffer_large_insert);

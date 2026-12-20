@@ -18,6 +18,8 @@
 #include "lsp.h"
 #include "palette.h"
 #include "plugin.h"
+#include "panes.h"
+#include "session.h"
 #include "prompt.h"
 #include "recovery.h"
 #include "render.h"
@@ -44,212 +46,18 @@
 
 extern Arena *session_arena;
 
-/* ── Multi-buffer entry (one per open file) ─────────────────── */
+#include "editor.h"
+#include "netjson.h"
+#include "collab.h"
+#include "guildui.h"
+#include "lspui.h"
 
-#define MAX_BUFFERS 32
-#define MAX_LSP_SESSIONS 8
-
-typedef struct {
-  LSPClient *client;
-  char server[128];
-  char root[1024];
-} LspSession;
-
-typedef struct {
-  Buffer    *buf;
-  char       filepath[1024];
-  char       file_uri[LSP_MAX_URI];
-  int        cx, cy;
-  bool       modified;
-  UndoStack  undo;
-  GitState   git;
-  int        lsp_session;
-  bool       lsp_did_open_sent;
-  bool       lsp_dirty;
-  struct timespec lsp_last_edit;
-  FileStamp  disk_stamp;        /* file on disk when last loaded/saved   */
-  uint64_t   swap_revision;     /* Buffer revision last written to swap  */
-  bool       swap_written;      /* a swap file exists for this buffer    */
-  bool       check_recovery;    /* look for a swap file once, on open    */
-  bool       recovered_view;    /* scratch buffer showing a swap file    */
-  bool       crlf;              /* file uses CRLF; buffer holds LF        */
-  char       scratch_title[48]; /* tab name for an unnamed buffer         */
-} BufferEntry;
-
-typedef struct {
-  /* ── Multi-buffer ────────────────────────────────────────── */
-  BufferEntry buffers[MAX_BUFFERS];
-  int buffer_count;
-  int active_buf;
-  LspSession lsp_sessions[MAX_LSP_SESSIONS];
-  int lsp_session_count;
-
-  /* ── Active buffer shortcuts (point into buffers[active_buf]) */
-  Buffer *buf;
-  const char *filepath;
-  char file_uri[LSP_MAX_URI];
-  int cx, cy;
-  bool modified;
-  UndoStack undo;
-  GitState git;
-
-  /* ── Shared state ────────────────────────────────────────── */
-  RenderState render;
-  UIRegistry ui;
-  RenderState split_render;
-  UIRegistry split_ui;
-  bool split_view;
-  int active_pane;
-  int pane_buffer[2];
-  int pane_scroll_row[2];
-  int pane_scroll_col[2];
-  int terminal_cols;
-  ForgeConfig cfg;
-  ForgeTheme theme;
-  LSPClient *lsp;
-  CompletionState completion;
-  PaletteState palette;
-  PluginHost plugins;
-  ForgeScriptVM scripts;
-  IPCBridge ipc;
-
-  bool running;
-  int  term_rows;
-  Prompt prompt;
-  struct timespec last_disk_check;
-  bool quit_after_save;      /* Save-all from the quit prompt is in progress */
-  bool show_hover;
-  char hover_text[4096];
-  int hover_row, hover_col;
-
-  int config_poll_counter;
-  int config_inotify_fd;
-  int config_watch_fd;
-  bool lsp_did_open_sent;
-  bool refs_panel_visible;
-  int  refs_selected_idx;
-
-  /* LSP time-based debounce: sync buffer after 300ms of idle */
-  bool lsp_dirty;                /* buffer changed since last sync? */
-  struct timespec lsp_last_edit; /* timestamp of last edit */
-
-  /* Guild panel */
-  bool guild_panel_visible;
-  char guild_chat_input[512];
-  int guild_chat_input_len;
-  int guild_ipc_timer; /* countdown for IPC reconnect */
-  char guild_name[128];
-  char guild_handle[64];
-  char guild_last_event[256];
-  int guild_peer_count;
-  int guild_status_timer;
-
-  /* Parsed peer handles from GUILD_STATUS_RESP */
-  #define MAX_GUILD_PEERS 32
-  char guild_peer_handles[32][64];
-  char guild_peer_files[32][128];
-  bool guild_peer_online[32];
-  #define GUILD_CHAT_LOG 12
-  struct { char from[64]; char text[192]; bool dm; } guild_chat[GUILD_CHAT_LOG];
-  int guild_chat_count;
-  int guild_peer_handle_count;
-
-  /* Find / replace bar (Ctrl+F / Ctrl+H) */
-  FindBar find;
-  size_t find_origin;   /* cursor offset when the query last changed */
-  LocList results;      /* project search results panel */
-  Macro macro;          /* keyboard macro (Alt+Q record, Alt+P play) */
-  Explorer explorer;    /* file tree dock widget (Alt+E) */
-  LocList problems;     /* diagnostics dock widget (Alt+D) */
-  struct { bool visible; int selected, scroll; } undo_panel; /* Alt+U */
-  struct { char owner[64]; char text[96]; } plugin_status[8];
-  int plugin_status_count;
-  struct {
-    char owner[64];
-    char title[PLUGIN_WIDGET_LINE];
-    char lines[PLUGIN_WIDGET_MAX_LINES][PLUGIN_WIDGET_LINE];
-    int count;
-  } plugin_panel;
-  bool sig_visible;     /* signature help popup */
-  LSPSignatureHelp sig;
-  int sig_line;
-  char focus[32];       /* dock widget with the keyboard; "" = editor */
-  int goal_col;         /* display column kept by Up/Down; -1 = none */
-  bool soft_wrap;       /* [editor] wrap, toggled with Alt+Z */
-  GitFileStatus *git_status;   /* explorer colors (refreshed while shown) */
-  int git_status_count;
-  struct timespec git_status_time;
-  char project_query[512];
-
-  /* Collaboration state */
-  char *collab_snapshot;      /* our buffer text at :collab time (initiator) */
-  char *collab_incoming;      /* initiator's document (responder)            */
-  size_t collab_incoming_len;
-  bool collab_active;
-  int  collab_session_id;
-  char collab_peer[64];
-  int  collab_peer_cursor_line;
-  int  collab_peer_cursor_col;
-  bool collab_peer_cursor_known;
-  bool collab_peer_has_color;
-  unsigned char collab_peer_rgb[3];
-  Buffer *collab_buf;         /* the buffer being co-edited (or requested)   */
-  int  collab_sent_line, collab_sent_col;  /* last cursor sent to the peer */
-  struct timespec collab_cursor_sent;
-  bool collab_ipc_was_connected;
-
-  /* Multi-cursor */
-  int extra_cx[16], extra_cy[16];
-  int extra_cursor_count;
-
-  /* Visual selection */
-  bool selection_active;
-  int  anchor_cx, anchor_cy;
-  bool modal_insert_mode;
-  bool modal_visual_mode;
-  char modal_pending;
-  char *modal_register;
-  size_t modal_register_len;
-  bool modal_register_linewise;
-} EditorState;
-
-static EditorState E;
+EditorState E;
 static Buffer *g_timeline_live; /* live buffer while a past commit is shown */
 
-/* Kinds of the one-line modal prompt (E.prompt.kind). */
-enum {
-  PK_NONE = 0,
-  PK_QUIT,              /* unsaved buffers on quit                 */
-  PK_SAVE_AS,           /* text: path for the active buffer        */
-  PK_SAVE_AS_OVERWRITE, /* confirm replacing an existing file      */
-  PK_SAVE_CONFLICT,     /* file changed on disk since it was read  */
-  PK_DISK_CHANGED,      /* changed on disk while we have edits     */
-  PK_DISK_DELETED,      /* file vanished from disk                 */
-  PK_RECOVER,           /* swap file found on open                 */
-  PK_CLOSE_BUFFER,      /* closing a modified buffer               */
-  PK_KIND_COUNT_STEP0,
-  PK_PROJECT_SEARCH,    /* text: pattern for project-wide search   */
-  PK_MACRO_TIMES,       /* text: replay count                      */
-  PK_GIT_COMMIT,        /* text: commit message                    */
-  PK_GIT_NEW_BRANCH,    /* text: name of a branch to create        */
-  PK_INVITE_ACCEPT,     /* text: a guild invite code               */
-  PK_EX_NEW_FILE,       /* text: new file name (explorer)          */
-  PK_EX_NEW_DIR,        /* text: new folder name                   */
-  PK_EX_RENAME,         /* text: new name                          */
-  PK_EX_DELETE,         /* confirm deleting a file or folder       */
-  PK_MOVE_PANEL,        /* choice: dock side for a panel           */
-  PK_RENAME,            /* text: new symbol name                   */
-  PK_RENAME_CONFIRM,    /* choice: apply the previewed rename      */
-};
 
 static Buffer *load_file_ex(const char *path, bool *crlf);
-static void open_file_at_path(const char *path);
 static void activate_lsp_for_active_buffer(void);
-static void lsp_flush_active_buffer(void);
-static void send_collab_op(int pos, bool is_insert, const char *text, int len);
-static void collab_end(const char *why);
-static void invite_accept_submit(const char *code);
-static void gutter_invalidate(void);
 static void configure_render_views(int rows, int cols);
 static void maybe_write_swaps(bool force);
 
@@ -258,10 +66,10 @@ static void maybe_write_swaps(bool force);
 /* Save current editor state into the active BufferEntry */
 static void timeline_leave_view(void);
 
-static void save_active_buffer(void) {
+void save_active_buffer(void) {
   if (E.buffer_count == 0) return;
   timeline_leave_view(); /* never store a read-only historical copy */
-  if (E.active_pane >= 0 && E.active_pane < 2) {
+  if (E.active_pane >= 0 && E.active_pane < PANES_MAX) {
     E.pane_buffer[E.active_pane] = E.active_buf;
     E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
     E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
@@ -286,11 +94,11 @@ static void save_active_buffer(void) {
 }
 
 /* Load a BufferEntry into the active editor state */
-static void load_buffer(int idx) {
+void load_buffer(int idx) {
   if (idx < 0 || idx >= E.buffer_count) return;
   BufferEntry *be = &E.buffers[idx];
   E.active_buf = idx;
-  if (E.active_pane >= 0 && E.active_pane < 2)
+  if (E.active_pane >= 0 && E.active_pane < PANES_MAX)
     E.pane_buffer[E.active_pane] = idx;
   E.buf        = be->buf;
   E.cx         = be->cx;
@@ -312,11 +120,11 @@ static void load_buffer(int idx) {
 
 /* Switch to a different buffer index */
 /* Forward declaration — plugin context needs updating on buffer switch */
-static EditorContext *g_plugin_ctx;
+EditorContext *g_plugin_ctx;
 
 static void report_script_error(void);
 
-static void switch_buffer(int idx) {
+void switch_buffer(int idx) {
   if (idx < 0 || idx >= E.buffer_count || idx == E.active_buf) return;
   maybe_write_swaps(true);
   save_active_buffer();
@@ -327,54 +135,218 @@ static void switch_buffer(int idx) {
   E.render.full_redraw = true;
 }
 
+/* Layout of the panes for this frame (set by configure_panes). */
+static int g_pane_gen;                 /* bumped when tree, zoom or focus changes */
+static PaneRect g_pane_rects[PANES_MAX];
+static PaneDivider g_pane_divs[PANES_MAX];
+static int g_pane_div_count;
+static Rect g_content_rect;            /* area left for the editor panes */
+
+static void sync_split_flag(void) {
+  E.split_view = E.panes.leaf_count > 1;
+  g_pane_gen++;
+}
+
+void mark_extras_redraw(void) {
+  for (int i = 0; i < PANES_MAX; i++) E.xr[i].full_redraw = true;
+}
+
+static void set_extras_wrap(void) {
+  for (int i = 0; i < PANES_MAX; i++) {
+    E.xr[i].soft_wrap = E.soft_wrap;
+    E.xr[i].wrap_seg = 0;
+  }
+}
+
+static int other_pane(void) {
+  return panes_cycle(&E.panes, E.active_pane, 1);
+}
+
 static void restore_pane_scrolls(void) {
   E.render.scroll_row = E.pane_scroll_row[E.active_pane];
   E.render.scroll_col = E.pane_scroll_col[E.active_pane];
-  E.split_render.scroll_row = E.pane_scroll_row[1 - E.active_pane];
-  E.split_render.scroll_col = E.pane_scroll_col[1 - E.active_pane];
+  for (int i = 0; i < PANES_MAX; i++) {
+    if (i == E.active_pane) continue;
+    E.xr[i].scroll_row = E.pane_scroll_row[i];
+    E.xr[i].scroll_col = E.pane_scroll_col[i];
+  }
+}
+
+/* Remember where every pane is scrolled to. */
+static void save_pane_scrolls(void) {
+  E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
+  E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
+  if (!E.split_view) return;
+  for (int i = 0; i < PANES_MAX; i++) {
+    if (i == E.active_pane || !panes_has(&E.panes, i)) continue;
+    E.pane_scroll_row[i] = E.xr[i].scroll_row;
+    E.pane_scroll_col[i] = E.xr[i].scroll_col;
+  }
+}
+
+static void pane_views_changed(void) {
+  configure_render_views(E.term_rows, E.terminal_cols);
+  restore_pane_scrolls();
+  E.render.full_redraw = true;
+  mark_extras_redraw();
+}
+
+/* Back to one pane without touching buffers (used when the terminal shrinks). */
+static void collapse_panes_quiet(void) {
+  panes_init(&E.panes);
+  E.active_pane = 0;
+  E.pane_zoom = false;
+  E.pane_buffer[0] = E.active_buf;
+  E.pane_scroll_row[0] = E.render.scroll_row;
+  E.pane_scroll_col[0] = E.render.scroll_col;
+  sync_split_flag();
+}
+
+static void collapse_panes(void) {
+  save_active_buffer();
+  collapse_panes_quiet();
+  pane_views_changed();
+}
+
+/* Does this tree fit in the editor area? */
+static bool panes_fit(const PaneTree *t) {
+  PaneRect r[PANES_MAX];
+  PaneDivider d[PANES_MAX];
+  int nd;
+  return panes_layout(t, g_content_rect, r, d, &nd);
+}
+
+static bool split_active_pane(PaneSplit how) {
+  PaneTree tmp = E.panes;
+  int id = panes_split(&tmp, E.active_pane, how);
+  if (id < 0) {
+    render_set_status(&E.render, "At most %d panes", PANES_MAX);
+    return false;
+  }
+  if (how == PANE_SIDE && E.panes.leaf_count == 1) {
+    /* The first side-by-side split starts at [ui].split_ratio. */
+    for (int i = 0; i < PANES_NODES; i++)
+      if (tmp.node[i].used && tmp.node[i].a < 0 && tmp.node[i].leaf == id)
+        panes_set_ratio(&tmp, tmp.node[i].parent, E.cfg.split_ratio);
+  }
+  if (!panes_fit(&tmp)) {
+    render_set_status(&E.render, "No room to split here (a pane needs %d columns by %d rows)",
+                      PANES_MIN_W, PANES_MIN_H);
+    return false;
+  }
+  E.panes = tmp;
+  E.pane_zoom = false;
+  E.pane_buffer[E.active_pane] = E.active_buf;
+  save_pane_scrolls();
+  E.pane_buffer[id] = E.buffer_count > 1 ? (E.active_buf + 1) % E.buffer_count : E.active_buf;
+  E.pane_scroll_row[id] = E.render.scroll_row;
+  E.pane_scroll_col[id] = E.render.scroll_col;
+  sync_split_flag();
+  pane_views_changed();
+  return true;
 }
 
 static void toggle_split_view(void) {
-  if (!E.split_view) {
-    if (E.terminal_cols < 80) {
-      render_set_status(&E.render, "Split view needs at least 80 columns");
-      return;
-    }
-    E.pane_buffer[E.active_pane] = E.active_buf;
-    E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
-    E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
-    int other = E.buffer_count > 1 ? (E.active_buf + 1) % E.buffer_count : E.active_buf;
-    E.pane_buffer[1 - E.active_pane] = other;
-    E.pane_scroll_row[1 - E.active_pane] = E.render.scroll_row;
-    E.pane_scroll_col[1 - E.active_pane] = E.render.scroll_col;
-    E.split_view = true;
-  } else {
-    save_active_buffer();
-    E.pane_buffer[E.active_pane] = E.active_buf;
-    E.split_view = false;
-  }
-  configure_render_views(E.term_rows, E.terminal_cols);
-  restore_pane_scrolls();
-  E.render.full_redraw = true;
-  E.split_render.full_redraw = true;
+  if (!E.split_view) split_active_pane(PANE_SIDE);
+  else collapse_panes();
 }
 
-static void focus_other_pane(void) {
-  if (!E.split_view) return;
+static void focus_pane(int id) {
+  if (!E.split_view || id == E.active_pane || !panes_has(&E.panes, id)) return;
   save_active_buffer();
-  E.active_pane = 1 - E.active_pane;
-  int next = E.pane_buffer[E.active_pane];
+  save_pane_scrolls();
+  E.active_pane = id;
+  int next = E.pane_buffer[id];
   if (next < 0 || next >= E.buffer_count) next = E.active_buf;
   load_buffer(next);
-  configure_render_views(E.term_rows, E.terminal_cols);
-  restore_pane_scrolls();
-  E.render.full_redraw = true;
-  E.split_render.full_redraw = true;
+  sync_split_flag();
+  pane_views_changed();
   if (g_plugin_ctx) g_plugin_ctx->buf = E.buf;
 }
 
+static void focus_other_pane(void) {
+  if (E.split_view) focus_pane(other_pane());
+}
+
+static void close_active_pane(void) {
+  if (!E.split_view) {
+    render_set_status(&E.render, "Only one pane");
+    return;
+  }
+  save_active_buffer();
+  save_pane_scrolls();
+  int victim = E.active_pane;
+  int target = panes_cycle(&E.panes, victim, -1);
+  panes_close(&E.panes, victim);
+  E.active_pane = target;
+  E.pane_zoom = false;
+  int next = E.pane_buffer[target];
+  if (next < 0 || next >= E.buffer_count) next = E.active_buf;
+  load_buffer(next);
+  sync_split_flag();
+  pane_views_changed();
+  if (g_plugin_ctx) g_plugin_ctx->buf = E.buf;
+}
+
+static void focus_pane_dir(PaneDir dir) {
+  if (!E.split_view) return;
+  if (E.pane_zoom) { E.pane_zoom = false; g_pane_gen++; pane_views_changed(); }
+  const PaneRect *me = &g_pane_rects[E.active_pane];
+  /* Prefer the neighbour next to the cursor, not just the pane's middle. */
+  int cur_row = me->rect.row + (E.cy - E.render.scroll_row);
+  int cur_col = me->rect.col + E.cx;
+  if (cur_row < me->rect.row) cur_row = me->rect.row;
+  if (cur_row >= me->rect.row + me->rect.h) cur_row = me->rect.row + me->rect.h - 1;
+  if (cur_col >= me->rect.col + me->rect.w) cur_col = me->rect.col + me->rect.w - 1;
+  int anchor = (dir == PANE_LEFT || dir == PANE_RIGHT) ? cur_row : cur_col;
+  int next = panes_neighbor(g_pane_rects, E.active_pane, dir, anchor);
+  if (next < 0) {
+    render_set_status(&E.render, "No pane to the %s",
+                      dir == PANE_LEFT ? "left" : dir == PANE_RIGHT ? "right"
+                      : dir == PANE_UP ? "top" : "bottom");
+    return;
+  }
+  focus_pane(next);
+}
+
+static void swap_with_next_pane(void) {
+  if (!E.split_view) return;
+  if (panes_swap(&E.panes, E.active_pane, other_pane())) {
+    g_pane_gen++;
+    pane_views_changed();
+  }
+}
+
+static void resize_active_pane(PaneSplit axis, int percent) {
+  if (!E.split_view) return;
+  if (!panes_grow(&E.panes, E.active_pane, axis, percent)) {
+    render_set_status(&E.render, "That pane cannot get %s",
+                      percent > 0 ? (axis == PANE_SIDE ? "wider" : "taller")
+                                  : (axis == PANE_SIDE ? "narrower" : "shorter"));
+    return;
+  }
+  if (!panes_fit(&E.panes)) {                 /* undo: would break a minimum size */
+    panes_grow(&E.panes, E.active_pane, axis, -percent);
+    render_set_status(&E.render, "No more room");
+    return;
+  }
+  g_pane_gen++;
+  pane_views_changed();
+}
+
+static void toggle_pane_zoom(void) {
+  if (!E.split_view) {
+    render_set_status(&E.render, "Only one pane");
+    return;
+  }
+  E.pane_zoom = !E.pane_zoom;
+  g_pane_gen++;
+  pane_views_changed();
+  render_set_status(&E.render, E.pane_zoom ? "Pane maximized (again to restore)" : "Panes restored");
+}
+
 /* Add a buffer from a Buffer* and filepath. Returns index. */
-static int add_buffer(Buffer *buf, const char *path) {
+int add_buffer(Buffer *buf, const char *path) {
   if (E.buffer_count >= MAX_BUFFERS) return -1;
   int idx = E.buffer_count;
   BufferEntry *be = &E.buffers[idx];
@@ -539,7 +511,7 @@ static void activate_lsp_for_active_buffer(void) {
 
 static void close_active_buffer_now(void);
 
-static void open_file_at_path(const char *path) {
+void open_file_at_path(const char *path) {
   if (!path || !path[0]) return;
 
   char abs_target[1024];
@@ -635,142 +607,20 @@ static void terminate_handler(int sig) {
 }
 
 /* ── Time helpers ───────────────────────────────────────────── */
-static void get_time(struct timespec *ts) {
+void get_time(struct timespec *ts) {
   clock_gettime(CLOCK_MONOTONIC, ts);
 }
 
 /* Returns milliseconds elapsed since `since` */
-static long ms_since(struct timespec *since) {
+long ms_since(struct timespec *since) {
   struct timespec now;
   get_time(&now);
   return (now.tv_sec - since->tv_sec) * 1000 +
          (now.tv_nsec - since->tv_nsec) / 1000000;
 }
 
-/* ── Small JSON helpers for forge-net IPC messages ─────────── */
-
-static int hex4(const char *s) {
-  int v = 0;
-  for (int k = 0; k < 4; k++) {
-    char c = s[k];
-    v <<= 4;
-    if (c >= '0' && c <= '9') v |= c - '0';
-    else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
-    else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
-    else return -1;
-  }
-  return v;
-}
-
-static bool json_get_string(const char *json, const char *key, char *out,
-                            size_t out_sz) {
-  if (!json || !key || !out || out_sz == 0)
-    return false;
-
-  char pattern[96];
-  snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-  const char *p = strstr(json, pattern);
-  if (!p)
-    return false;
-  p = strchr(p + strlen(pattern), ':');
-  if (!p)
-    return false;
-  p++;
-  while (*p == ' ' || *p == '\t')
-    p++;
-  if (*p != '"')
-    return false;
-  p++;
-
-  size_t n = 0;
-  while (*p && *p != '"' && n + 4 < out_sz) {
-    if (*p == '\\' && p[1]) {
-      p++;
-      switch (*p) {
-      case 'n': out[n++] = '\n'; p++; break;
-      case 't': out[n++] = '\t'; p++; break;
-      case 'r': out[n++] = '\r'; p++; break;
-      case 'b': out[n++] = '\b'; p++; break;
-      case 'f': out[n++] = '\f'; p++; break;
-      case 'u': {
-        int cp = hex4(p + 1);
-        if (cp < 0) { out[n++] = 'u'; p++; break; }
-        p += 5;
-        if (cp < 0x80) out[n++] = (char)cp;
-        else if (cp < 0x800) {
-          out[n++] = (char)(0xC0 | (cp >> 6));
-          out[n++] = (char)(0x80 | (cp & 0x3F));
-        } else if (cp >= 0xD800 && cp < 0xE000) {
-          out[n++] = '?'; /* lone surrogate */
-        } else {
-          out[n++] = (char)(0xE0 | (cp >> 12));
-          out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-          out[n++] = (char)(0x80 | (cp & 0x3F));
-        }
-        break;
-      }
-      default: out[n++] = *p++; break;
-      }
-    } else {
-      out[n++] = *p++;
-    }
-  }
-  out[n] = '\0';
-  return true;
-}
-
-static bool json_get_bool(const char *json, const char *key, bool *out) {
-  char pattern[96];
-  snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-  const char *p = strstr(json, pattern);
-  if (!p || !(p = strchr(p + strlen(pattern), ':')))
-    return false;
-  p++;
-  while (*p == ' ')
-    p++;
-  if (strncmp(p, "true", 4) == 0) { *out = true; return true; }
-  if (strncmp(p, "false", 5) == 0) { *out = false; return true; }
-  return false;
-}
-
-/* ── Escaped JSON builder for IPC messages ──────────────────────
-   ipc_send_kv("CHAT_SEND", "guild", "", "text", s, NULL)          */
-typedef struct { char *p; size_t len, cap; } Str;
-
-static bool str_put(Str *s, const char *d, size_t n) {
-  if (s->len + n + 1 > s->cap) {
-    size_t nc = s->cap ? s->cap : 256;
-    while (s->len + n + 1 > nc) nc *= 2;
-    char *np = realloc(s->p, nc);
-    if (!np) return false;
-    s->p = np;
-    s->cap = nc;
-  }
-  memcpy(s->p + s->len, d, n);
-  s->len += n;
-  s->p[s->len] = '\0';
-  return true;
-}
-
-static bool str_put_esc(Str *s, const char *d) {
-  for (; *d; d++) {
-    unsigned char c = (unsigned char)*d;
-    char t[8];
-    if (c == '"' || c == '\\') {
-      t[0] = '\\'; t[1] = (char)c;
-      if (!str_put(s, t, 2)) return false;
-    } else if (c == '\n') { if (!str_put(s, "\\n", 2)) return false; }
-    else if (c == '\t') { if (!str_put(s, "\\t", 2)) return false; }
-    else if (c == '\r') { if (!str_put(s, "\\r", 2)) return false; }
-    else if (c < 0x20) {
-      int n = snprintf(t, sizeof t, "\\u%04x", c);
-      if (!str_put(s, t, (size_t)n)) return false;
-    } else if (!str_put(s, d, 1)) return false;
-  }
-  return true;
-}
-
-static bool ipc_send_kv(const char *type, ...) {
+/* ipc_send_kv("TYPE", "key", "value", ..., NULL): a flat message to forge-net. */
+bool ipc_send_kv(const char *type, ...) {
   Str s = {0};
   bool ok = str_put(&s, "{\"type\":\"", 9) && str_put_esc(&s, type) &&
             str_put(&s, "\"", 1);
@@ -787,25 +637,6 @@ static bool ipc_send_kv(const char *type, ...) {
   ok = ok && s.len <= IPC_MAX_MSG_SZ && ipc_send(&E.ipc, s.p, (int)s.len);
   free(s.p);
   return ok;
-}
-
-static bool json_get_int(const char *json, const char *key, int *out) {
-  if (!json || !key || !out)
-    return false;
-
-  char pattern[96];
-  snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-  const char *p = strstr(json, pattern);
-  if (!p)
-    return false;
-  p = strchr(p + strlen(pattern), ':');
-  if (!p)
-    return false;
-  p++;
-  while (*p == ' ' || *p == '\t')
-    p++;
-  *out = atoi(p);
-  return true;
 }
 
 static char *base64_encode_bytes(const unsigned char *data, size_t len) {
@@ -859,7 +690,6 @@ static char *read_whole_file(const char *path, size_t *out_len) {
   return data;
 }
 
-static char *read_text_normalized(const char *path, size_t *len, bool *crlf);
 
 /* Load a file into a new Buffer; CRLF files are converted to LF and
    reported through *crlf so saving can restore them. */
@@ -875,7 +705,7 @@ static Buffer *load_file_ex(const char *path, bool *crlf) {
 
 
 /* ── Base64 decode helper ────────────────────────────────────────── */
-static unsigned char *base64_decode_bytes(const char *input, size_t *out_len) {
+unsigned char *base64_decode_bytes(const char *input, size_t *out_len) {
   static const int decode_table[256] = {
     ['A']=0,['B']=1,['C']=2,['D']=3,['E']=4,['F']=5,['G']=6,['H']=7,
     ['I']=8,['J']=9,['K']=10,['L']=11,['M']=12,['N']=13,['O']=14,['P']=15,
@@ -916,64 +746,49 @@ static unsigned char *base64_decode_bytes(const char *input, size_t *out_len) {
 static void update_layout(void) {
   bool gutter_visible = E.cfg.show_line_numbers;
   ui_layout(&E.ui, false, gutter_visible, false, 0, false);
-  if (E.split_view)
-    ui_layout(&E.split_ui, false, gutter_visible, false, 0, false);
-}
-
-static int split_left_width(int cols) {
-  int available = cols - 1; /* reserve the separator column */
-  int ratio = E.cfg.split_ratio;
-  if (ratio < 25) ratio = 25;
-  if (ratio > 75) ratio = 75;
-  int left = available * ratio / 100;
-  if (left < 20) left = 20;
-  if (left > available - 20) left = available - 20;
-  return left;
+  for (int i = 0; i < PANES_MAX; i++)
+    ui_layout(&E.xui[i], false, gutter_visible, false, 0, false);
 }
 
 static Layout g_layout;          /* dock widgets placed this frame */
-static Rect g_content_rect;      /* area left for the editor panes */
 
 static bool dock_widget_active(const char *id, Dock side, int *pref, void *ud);
 
 /* Size the editor pane(s) to the content rectangle. */
 static void configure_panes(Rect c) {
-  int rows = c.h, cols = c.w;
-  if (E.split_view && cols < 41) {
-    E.split_view = false;
+  memset(g_pane_rects, 0, sizeof(g_pane_rects));
+  g_pane_div_count = 0;
+  if (E.split_view && !E.pane_zoom &&
+      !panes_layout(&E.panes, c, g_pane_rects, g_pane_divs, &g_pane_div_count)) {
+    collapse_panes_quiet();
+    memset(g_pane_rects, 0, sizeof(g_pane_rects));
+    g_pane_div_count = 0;
     render_set_status(&E.render, "Not enough room for split view");
   }
-  if (E.split_view) {
-    int widths[2] = {split_left_width(cols), 0};
-    widths[1] = cols - widths[0] - 1;
-    int active_width = widths[E.active_pane];
-    int other_width = widths[1 - E.active_pane];
-    int active_col = E.active_pane == 0 ? 0 : widths[0] + 1;
-    int other_col = E.active_pane == 0 ? widths[0] + 1 : 0;
-    render_resize(&E.render, active_width, rows);
-    render_resize(&E.split_render, other_width, rows);
-    E.render.viewport_col = c.col - 1 + active_col;
-    E.split_render.viewport_col = c.col - 1 + other_col;
-    E.render.viewport_row = c.row - 1;
-    E.split_render.viewport_row = c.row - 1;
-    E.render.clear_terminal = false;
-    E.split_render.clear_terminal = false;
-    ui_resize(&E.ui, active_width, rows);
-    ui_resize(&E.split_ui, other_width, rows);
-  } else {
-    render_resize(&E.render, cols, rows);
-    E.render.viewport_col = c.col - 1;
-    E.render.viewport_row = c.row - 1;
+  if (!E.split_view || E.pane_zoom) {
+    g_pane_rects[E.active_pane].present = true;
+    g_pane_rects[E.active_pane].rect = c;
+  }
+  bool whole_terminal = !E.split_view || E.pane_zoom;
+  for (int id = 0; id < PANES_MAX; id++) {
+    if (!g_pane_rects[id].present) continue;
+    Rect r = g_pane_rects[id].rect;
+    RenderState *rs = id == E.active_pane ? &E.render : &E.xr[id];
+    UIRegistry *ui = id == E.active_pane ? &E.ui : &E.xui[id];
+    render_resize(rs, r.w, r.h);
+    rs->viewport_col = r.col - 1;
+    rs->viewport_row = r.row - 1;
     /* Only clear the whole terminal when the pane is the whole terminal;
        docks repaint themselves every frame. */
-    E.render.clear_terminal = c.row == 1 && c.col == 1 && cols == E.terminal_cols;
-    ui_resize(&E.ui, cols, rows);
+    rs->clear_terminal = whole_terminal && id == E.active_pane &&
+                         c.row == 1 && c.col == 1 && c.w == E.terminal_cols;
+    ui_resize(ui, r.w, r.h);
   }
   render_set_theme(&E.render, &E.theme);
-  render_set_theme(&E.split_render, &E.theme);
+  for (int i = 0; i < PANES_MAX; i++) render_set_theme(&E.xr[i], &E.theme);
   update_layout();
   E.render.full_redraw = true;
-  E.split_render.full_redraw = true;
+  mark_extras_redraw();
 }
 
 /* Place the dock widgets and resize the panes if the editor area moved.
@@ -982,15 +797,12 @@ static void apply_layout(bool force) {
   layout_compute(E.terminal_cols, E.term_rows, E.cfg.slots, E.cfg.slot_count,
                  dock_widget_active, NULL, &g_layout);
   Rect c = g_layout.content;
-  static bool applied_split;
-  static int applied_pane;
-  if (force || applied_split != E.split_view || applied_pane != E.active_pane ||
+  static int applied_gen = -1;
+  if (force || applied_gen != g_pane_gen ||
       memcmp(&c, &g_content_rect, sizeof(c)) != 0) {
     g_content_rect = c;
-    applied_split = E.split_view;
-    applied_pane = E.active_pane;
     configure_panes(c);
-    applied_split = E.split_view; /* configure_panes may turn split off */
+    applied_gen = g_pane_gen;                 /* configure_panes may collapse the tree */
     /* Clear what docks may have left behind */
     (void)write(STDOUT_FILENO, "\x1b[0m\x1b[2J", 8);
   }
@@ -1013,16 +825,7 @@ static int watch_config_dir(int fd) {
 }
 
 static void refresh_render_views_from_config(void) {
-  if (E.split_view) {
-    int other = 1 - E.active_pane;
-    E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
-    E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
-    E.pane_scroll_row[other] = E.split_render.scroll_row;
-    E.pane_scroll_col[other] = E.split_render.scroll_col;
-  } else {
-    E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
-    E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
-  }
+  save_pane_scrolls();
   configure_render_views(E.term_rows, E.terminal_cols);
   restore_pane_scrolls();
 }
@@ -1045,7 +848,7 @@ static int line_byte_col_at_display(Buffer *b, int cy, int display_col) {
   return byte_col > INT_MAX ? INT_MAX : (int)byte_col;
 }
 
-static int cursor_lsp_utf16_col(void) {
+int cursor_lsp_utf16_col(void) {
   char *line = buffer_get_line(E.buf, E.cy);
   if (!line) return E.cx;
   size_t units = utf8_utf16_col(line, strlen(line), (size_t)E.cx);
@@ -1053,7 +856,7 @@ static int cursor_lsp_utf16_col(void) {
   return units > INT_MAX ? INT_MAX : (int)units;
 }
 
-static int line_byte_col_from_lsp_utf16(Buffer *b, int row, int utf16_col) {
+int line_byte_col_from_lsp_utf16(Buffer *b, int row, int utf16_col) {
   if (utf16_col <= 0) return 0;
   char *line = buffer_get_line(b, row);
   if (!line) return utf16_col;
@@ -1070,7 +873,7 @@ static int cursor_display_col(void) {
   return col;
 }
 
-static void clamp_cx(int *cx, int cy) {
+void clamp_cx(int *cx, int cy) {
   int max = line_len(E.buf, cy);
   if (*cx > max)
     *cx = max;
@@ -1150,7 +953,7 @@ static void move_word_right(void) {
 }
 
 /* ── Get word at cursor ─────────────────────────────────────── */
-static void get_word_at_cursor(char *word, int max_len) {
+void get_word_at_cursor(char *word, int max_len) {
   word[0] = '\0';
   char *line = buffer_get_line(E.buf, E.cy);
   if (!line)
@@ -1180,15 +983,15 @@ static void get_word_at_cursor(char *word, int max_len) {
 static const char *active_lang_id(void) {
   return lang_for_path(E.filepath)->id;
 }
-static int indent_width(void) {
+int indent_width(void) {
   return config_indent_width(&E.cfg, active_lang_id());
 }
-static bool indent_with_spaces(void) {
+bool indent_with_spaces(void) {
   return config_use_spaces(&E.cfg, active_lang_id());
 }
 
 /* ── Mark buffer as modified (shared helper) ────────────────── */
-static void mark_modified(void) {
+void mark_modified(void) {
   E.modified = true;
   E.lsp_dirty = true;
   get_time(&E.lsp_last_edit);
@@ -1233,7 +1036,6 @@ static void script_wrap_selection(void *ctx, const char *prefix,
   }
   offset_to_rowcol(start + replacement_len, &E.cy, &E.cx);
   E.selection_active = false;
-  E.modal_visual_mode = false;
   E.render.full_redraw = true;
   render_set_status(&E.render, "Wrapped selection");
   free(replacement);
@@ -1290,6 +1092,58 @@ static bool fire_selected_script_key(int key) {
   return handled;
 }
 
+/* [keys]: user bindings win over ForgeScript on_key and the built-in keys.
+   A command is a palette title ("Split Right"); "none" frees a key. */
+static PaletteCommand *find_palette_command(const char *title) {
+  for (int i = 0; i < E.palette.command_count; i++)
+    if (!strcasecmp(E.palette.commands[i].name, title)) return &E.palette.commands[i];
+  return NULL;
+}
+
+static bool run_user_binding(int key) {
+  for (int i = 0; i < E.cfg.key_count; i++) {
+    if (E.cfg.keys[i].key != key) continue;
+    const char *cmd = E.cfg.keys[i].command;
+    if (!strcasecmp(cmd, "none")) return true;
+    PaletteCommand *pc = find_palette_command(cmd);
+    if (!pc || !pc->action) {
+      render_set_status(&E.render, "[keys] %s: no command named \"%s\" (see Ctrl+P)",
+                        E.cfg.keys[i].name, cmd);
+      return true;
+    }
+    pc->action(pc->ctx);
+    return true;
+  }
+  return false;
+}
+
+/* One message about a bad config, or NULL. Written to `out`. */
+static bool config_problem(char *out, size_t cap) {
+  if (E.cfg.load_warning[0]) {
+    snprintf(out, cap, "%s", E.cfg.load_warning);
+    return true;
+  }
+  if (E.cfg.modal_ignored) {
+    snprintf(out, cap, "modal = true is ignored: Vim-style modal mode was removed (see [keys])");
+    return true;
+  }
+  for (int i = 0; i < E.cfg.key_count; i++) {
+    const char *cmd = E.cfg.keys[i].command;
+    if (strcasecmp(cmd, "none") && !find_palette_command(cmd)) {
+      snprintf(out, cap, "[keys] %s: no command named \"%s\" (see Ctrl+P)",
+               E.cfg.keys[i].name, cmd);
+      return true;
+    }
+  }
+  return false;
+}
+
+static void report_config_loaded(bool reloaded) {
+  char msg[256];
+  if (config_problem(msg, sizeof(msg))) render_set_status(&E.render, "%s", msg);
+  else if (reloaded) render_set_status(&E.render, "config reloaded");
+}
+
 /* ── LSP time-based debounce ────────────────────────────────── */
 static void lsp_debounce_sync(void) {
   if (!E.lsp || !E.lsp->running || !E.lsp->initialized)
@@ -1308,7 +1162,7 @@ static void lsp_debounce_sync(void) {
   }
 }
 
-static void lsp_flush_active_buffer(void) {
+void lsp_flush_active_buffer(void) {
   if (!E.lsp_dirty) return;
   if (E.lsp && E.lsp->running && E.lsp->initialized && E.file_uri[0]) {
     char *text = buffer_get_text(E.buf);
@@ -1819,12 +1673,7 @@ static bool handle_find_key(int key) {
   return true;
 }
 
-static bool focus_is(const char *id);
-static void focus_panel(const char *id);
-static void focus_editor(void);
 static bool entry_modified(int i);
-static void problems_open_selected(void);
-static const char *path_basename(const char *p);
 static void close_active_buffer_now(void);
 
 /* ══════════════════════════════════════════════════════════════
@@ -1833,7 +1682,7 @@ static void close_active_buffer_now(void);
 
 /* Top of the project: the git work tree containing the active file (or the
    current directory), else that directory itself. */
-static void project_root(char *out, size_t cap) {
+void project_root(char *out, size_t cap) {
   char start[PATH_MAX];
   if (E.filepath && E.filepath[0] == '/') {
     snprintf(start, sizeof(start), "%s", E.filepath);
@@ -1860,7 +1709,7 @@ static void project_root(char *out, size_t cap) {
 }
 
 /* Open path (absolute, or relative to root) at 1-based line/col. */
-static bool goto_location(const char *root, const char *path, int line, int col) {
+bool goto_location(const char *root, const char *path, int line, int col) {
   char full[PATH_MAX];
   if (path[0] == '/') snprintf(full, sizeof(full), "%s", path);
   else snprintf(full, sizeof(full), "%s/%s", root, path);
@@ -1900,7 +1749,7 @@ static void results_open_selected(void) {
   }
 }
 
-static void results_close(void) {
+void results_close(void) {
   E.results.visible = false;
   if (focus_is("results")) focus_editor();
   E.render.full_redraw = true;
@@ -1991,8 +1840,6 @@ static void cmd_focus_results(void *ctx) {
 static void play_macro_times(int times);
 static void explorer_prompt_result(PromptResult res);
 static void move_panel_choice(char c);
-static void rename_submit(const char *name);
-static void rename_confirm(PromptResult res);
 
 static void git_commit_submit(const char *message);
 static void git_new_branch_submit(const char *name);
@@ -2078,10 +1925,8 @@ static void cmd_macro_play_n(void *ctx) {
    Dock widgets: tab bar, explorer, guild, references, results, timeline
    ══════════════════════════════════════════════════════════════ */
 
-static void render_guild_panel(Rect rc);
-static void render_references_panel(Rect rc);
 
-static bool focus_is(const char *id) { return strcmp(E.focus, id) == 0; }
+bool focus_is(const char *id) { return strcmp(E.focus, id) == 0; }
 
 static char g_last_panel[32];    /* last focused panel, for Move/Grow */
 
@@ -2091,14 +1936,14 @@ static void sync_focus_flags(void) {
   E.problems.focused = focus_is("diagnostics");
 }
 
-static void focus_panel(const char *id) {
+void focus_panel(const char *id) {
   snprintf(E.focus, sizeof(E.focus), "%s", id ? id : "");
   if (E.focus[0]) snprintf(g_last_panel, sizeof(g_last_panel), "%s", E.focus);
   sync_focus_flags();
   E.render.full_redraw = true;
 }
 
-static void focus_editor(void) { focus_panel(""); }
+void focus_editor(void) { focus_panel(""); }
 
 static bool dock_widget_active(const char *id, Dock side, int *pref, void *ud) {
   (void)ud;
@@ -2547,14 +2392,15 @@ static void draw_docks(void) {
     else if (!strcmp(pw->id, "timeline"))
       render_timeline_at(&E.render, rc.row, rc.col, rc.w);
   }
-  /* Split divider at the pane boundary */
-  if (E.split_view) {
-    Rect c = g_content_rect;
-    int col = c.col + split_left_width(c.w);
+  /* Dividers between side-by-side panes (stacked panes use their status bars) */
+  if (E.split_view && !E.pane_zoom) {
     char d[64];
-    for (int r = 0; r < c.h; r++) {
-      int n = snprintf(d, sizeof(d), "\x1b[%d;%dH\x1b[90m\xe2\x94\x82\x1b[0m", c.row + r, col);
-      if (n > 0) (void)write(STDOUT_FILENO, d, (size_t)n);
+    for (int k = 0; k < g_pane_div_count; k++) {
+      for (int r = 0; r < g_pane_divs[k].len; r++) {
+        int n = snprintf(d, sizeof(d), "\x1b[%d;%dH\x1b[90m\xe2\x94\x82\x1b[0m",
+                         g_pane_divs[k].row + r, g_pane_divs[k].col);
+        if (n > 0) (void)write(STDOUT_FILENO, d, (size_t)n);
+      }
     }
   }
 }
@@ -2655,6 +2501,51 @@ static void resize_panel(int delta) {
                     (sp->side == DOCK_LEFT || sp->side == DOCK_RIGHT) ? "columns" : "rows");
 }
 
+/* Give the focused panel all the room it can have: the editor shrinks to its
+   minimum. Run it again to put the old size back. */
+static char g_maxed_panel[LAYOUT_ID_LEN];
+static int g_maxed_size;
+
+static void cmd_maximize_panel(void *ctx) {
+  (void)ctx;
+  const char *id = panel_for_command();
+  int si = id ? layout_slot_of(E.cfg.slots, E.cfg.slot_count, id) : -1;
+  if (si < 0) {
+    render_set_status(&E.render, "Open or focus a panel first (F6 cycles panels)");
+    return;
+  }
+  SlotSpec *sp = &E.cfg.slots[si];
+  if (g_maxed_panel[0] && !strcmp(g_maxed_panel, id)) {
+    sp->size = g_maxed_size;
+    g_maxed_panel[0] = '\0';
+    apply_layout(true);
+    render_set_status(&E.render, "%s restored to its old size", id);
+    return;
+  }
+  int saved = sp->size;
+  bool sideways = sp->side == DOCK_LEFT || sp->side == DOCK_RIGHT;
+  int size = sideways ? E.terminal_cols : E.term_rows;
+  for (; size >= 3; size--) {
+    sp->size = size;
+    Layout probe;
+    layout_compute(E.terminal_cols, E.term_rows, E.cfg.slots, E.cfg.slot_count,
+                   dock_widget_active, NULL, &probe);
+    if (layout_find(&probe, id) && probe.content.w >= LAYOUT_MIN_W &&
+        probe.content.h >= LAYOUT_MIN_H)
+      break;
+  }
+  if (size < 3) {
+    sp->size = saved;
+    render_set_status(&E.render, "No room to enlarge %s", id);
+    return;
+  }
+  snprintf(g_maxed_panel, sizeof(g_maxed_panel), "%s", id);
+  g_maxed_size = saved;
+  apply_layout(true);
+  render_set_status(&E.render, "%s enlarged to %d %s; run Maximize Panel again to restore",
+                    id, size, sideways ? "columns" : "rows");
+}
+
 static void cmd_grow_panel(void *ctx) { (void)ctx; resize_panel(1); }
 static void cmd_shrink_panel(void *ctx) { (void)ctx; resize_panel(-1); }
 
@@ -2679,6 +2570,12 @@ static void cmd_save_layout(void *ctx) {
   char text[8192];
   int n = layout_to_toml(E.cfg.slots, E.cfg.slot_count, text, (int)sizeof(text));
   if (n <= 0 || n >= (int)sizeof(text)) return;
+  if (E.split_view) {                    /* the shape of the editor panes */
+    char shape[96];
+    panes_to_string(&E.panes, shape, sizeof(shape));
+    int m = snprintf(text + n, sizeof(text) - (size_t)n, "\n[ui]\npanes = \"%s\"\n", shape);
+    if (m > 0 && n + m < (int)sizeof(text)) n += m;
+  }
   const char *path = config_layout_path(&E.cfg);
   if (!mkdirs_for(path, false)) {
     render_set_status(&E.render, "Could not create %s", path);
@@ -2727,12 +2624,11 @@ static void cmd_toggle_wrap(void *ctx) {
   (void)ctx;
   E.soft_wrap = !E.soft_wrap;
   E.render.soft_wrap = E.soft_wrap;
-  E.split_render.soft_wrap = E.soft_wrap;
   E.render.wrap_seg = 0;
-  E.split_render.wrap_seg = 0;
+  set_extras_wrap();
   E.render.scroll_col = 0;
   E.render.full_redraw = true;
-  E.split_render.full_redraw = true;
+  mark_extras_redraw();
   render_set_status(&E.render, "Word wrap %s", E.soft_wrap ? "on" : "off");
 }
 
@@ -2864,7 +2760,7 @@ static void move_vertical(int delta) {
 /* ── Line endings and save-time cleanup ───────────────────── */
 
 /* Load a file, converting CRLF to LF (remembered per buffer). */
-static char *read_text_normalized(const char *path, size_t *len, bool *crlf) {
+char *read_text_normalized(const char *path, size_t *len, bool *crlf) {
   size_t n = 0;
   char *raw = read_whole_file(path, &n);
   if (crlf) *crlf = false;
@@ -2906,7 +2802,7 @@ static bool entry_modified(int i) {
   return i == E.active_buf ? E.modified : E.buffers[i].modified;
 }
 
-static const char *path_basename(const char *p) {
+const char *path_basename(const char *p) {
   if (!p || !p[0]) return "[untitled]";
   const char *b = strrchr(p, '/');
   return b ? b + 1 : p;
@@ -2919,7 +2815,7 @@ static bool apply_text_minimal(const char *old, size_t old_len,
 /* Replace the whole active buffer with `text` as one undo step. Only the
    differing slice is edited (and sent to collaborators). Returns false
    when the edit was refused (too large while co-editing). */
-static bool replace_active_text(const char *text, size_t len) {
+bool replace_active_text(const char *text, size_t len) {
   char *old = buffer_get_text(E.buf);
   size_t old_len = old ? strlen(old) : 0;
   if (old && old_len == len && memcmp(old, text, len) == 0) {
@@ -3047,7 +2943,7 @@ static void open_save_as_prompt(void) {
   prompt_open_text(&E.prompt, PK_SAVE_AS, E.active_buf, "Save as:", initial);
 }
 
-static void cmd_save(void *ctx) {
+void cmd_save(void *ctx) {
   (void)ctx;
   if (!E.filepath || !E.filepath[0]) {
     open_save_as_prompt();
@@ -3223,7 +3119,7 @@ static void close_active_buffer_now(void) {
     memmove(&E.buffers[idx], &E.buffers[idx + 1],
             (size_t)(E.buffer_count - idx - 1) * sizeof(BufferEntry));
     E.buffer_count--;
-    for (int p = 0; p < 2; p++) {
+    for (int p = 0; p < PANES_MAX; p++) {
       if (E.pane_buffer[p] > idx) E.pane_buffer[p]--;
       else if (E.pane_buffer[p] == idx)
         E.pane_buffer[p] = idx < E.buffer_count ? idx : E.buffer_count - 1;
@@ -3234,7 +3130,7 @@ static void close_active_buffer_now(void) {
   if (g_plugin_ctx) g_plugin_ctx->buf = E.buf;
   E.selection_active = false;
   E.render.full_redraw = true;
-  E.split_render.full_redraw = true;
+  mark_extras_redraw();
 }
 
 static void request_close_buffer(void) {
@@ -3334,6 +3230,12 @@ static void cmd_keyboard_shortcuts(void *ctx) {
   };
   for (size_t i = 0; i < sizeof(core) / sizeof(core[0]); i++)
     KS_ADD("  %-26s %s\n", core[i][0], core[i][1]);
+  if (E.cfg.key_count > 0) {
+    KS_ADD("\nYour key bindings ([keys] in config.toml; they override the keys above)\n");
+    for (int i = 0; i < E.cfg.key_count; i++)
+      KS_ADD("  %-26s %s\n", E.cfg.keys[i].name,
+             !strcasecmp(E.cfg.keys[i].command, "none") ? "(unbound)" : E.cfg.keys[i].command);
+  }
   KS_ADD("\nCommands (Ctrl+P)\n");
   for (int i = 0; i < E.palette.command_count; i++) {
     PaletteCommand *c = &E.palette.commands[i];
@@ -3506,8 +3408,8 @@ static void compare_active_with_swap(void) {
   E.buffers[idx].check_recovery = false;
   if (!E.split_view) toggle_split_view();
   if (E.split_view) {
-    E.pane_buffer[1 - E.active_pane] = idx;
-    E.pane_scroll_row[1 - E.active_pane] = 0;
+    E.pane_buffer[other_pane()] = idx;
+    E.pane_scroll_row[other_pane()] = 0;
     restore_pane_scrolls();
     render_set_status(&E.render, "Left: file on disk · Right: recovered copy");
   } else {
@@ -3743,8 +3645,6 @@ static void cmd_open_file(void *ctx) {
 
 /* Language-server formatting (textDocument/formatting), see the LSP
    section; returns false when no server offers it. */
-static bool lsp_try_format(void);
-static bool lsp_usable(const char *feature, bool supported);
 
 /* Format the buffer (not the file on disk): write it to a temp file next to
    the original so the formatter finds its project config, run the
@@ -4209,7 +4109,6 @@ static void cmd_paste_clipboard(void *ctx) {
   send_collab_op((int)pos, true, paste, (int)paste_len);
   offset_to_rowcol(pos + paste_len, &E.cy, &E.cx);
   E.selection_active = false;
-  E.modal_visual_mode = false;
   mark_modified();
   E.render.full_redraw = true;
   update_completion_on_edit();
@@ -4233,8 +4132,7 @@ static void cmd_delete_selection(void) {
   if (len == 0) {
     free(whole);
     E.selection_active = false;
-    E.modal_visual_mode = false;
-    return;
+      return;
   }
   if (E.collab_active && len > 512) {
     free(whole);
@@ -4250,311 +4148,12 @@ static void cmd_delete_selection(void) {
   send_collab_op((int)start, false, deleted, (int)len);
   offset_to_rowcol(start, &E.cy, &E.cx);
   E.selection_active = false;
-  E.modal_visual_mode = false;
   mark_modified();
   E.render.full_redraw = true;
   update_completion_on_edit();
   render_set_status(&E.render, "Deleted selection");
   free(deleted);
   free(whole);
-}
-
-static void modal_yank_line(void) {
-  char *line = buffer_get_line(E.buf, E.cy);
-  if (!line) return;
-  size_t len = strlen(line);
-  size_t start = buffer_line_to_offset(E.buf, (size_t)E.cy);
-  size_t total = buffer_total_len(E.buf);
-  bool has_newline = len == 0 || start + len < total;
-  char *copy = malloc(len + (has_newline ? 1 : 0) + 1);
-  if (!copy) {
-    free(line);
-    render_set_status(&E.render, "Yank failed: out of memory");
-    return;
-  }
-  memcpy(copy, line, len);
-  if (has_newline) copy[len++] = '\n';
-  copy[len] = '\0';
-  free(line);
-  free(E.modal_register);
-  E.modal_register = copy;
-  E.modal_register_len = len;
-  E.modal_register_linewise = true;
-  render_set_status(&E.render, "Yanked line");
-}
-
-static void modal_delete_line(void) {
-  size_t total = buffer_total_len(E.buf);
-  size_t start = buffer_line_to_offset(E.buf, (size_t)E.cy);
-  char *line = buffer_get_line(E.buf, E.cy);
-  if (!line) return;
-  size_t line_len_bytes = strlen(line);
-  free(line);
-
-  size_t end = start + line_len_bytes;
-  if (end < total) {
-    end++; /* consume this line's newline */
-  } else if (E.cy > 0 && start > 0) {
-    start--; /* deleting the last line also removes its preceding newline */
-  }
-  if (end <= start) return;
-  size_t len = end - start;
-  char *deleted = malloc(len + 1);
-  if (!deleted) {
-    render_set_status(&E.render, "Delete failed: out of memory");
-    return;
-  }
-  buffer_read_range(E.buf, start, deleted, len);
-  deleted[len] = '\0';
-  int old_cx = E.cx, old_cy = E.cy;
-  undo_record(&E.undo, UNDO_DELETE, start, deleted, len, old_cx, old_cy);
-  buffer_delete(E.buf, start, len);
-  send_collab_op((int)start, false, deleted, (int)len);
-  size_t line_count = buffer_line_count(E.buf);
-  if ((size_t)E.cy >= line_count && E.cy > 0) E.cy--;
-  E.cx = 0;
-  clamp_cx(&E.cx, E.cy);
-  E.selection_active = false;
-  E.modal_visual_mode = false;
-  E.render.full_redraw = true;
-  mark_modified();
-  update_completion_on_edit();
-  free(deleted);
-}
-
-static void modal_paste_register(bool after_cursor) {
-  if (!E.modal_register || E.modal_register_len == 0) {
-    render_set_status(&E.render, "Register is empty");
-    return;
-  }
-  size_t pos;
-  const char *text = E.modal_register;
-  size_t len = E.modal_register_len;
-  char *joined = NULL;
-  if (E.modal_register_linewise) {
-    if (after_cursor) {
-      size_t next_line = (size_t)E.cy + 1;
-      if (next_line < buffer_line_count(E.buf)) {
-        pos = buffer_line_to_offset(E.buf, next_line);
-      } else {
-        pos = buffer_total_len(E.buf);
-        if (pos > 0) {
-          char last;
-          buffer_read_range(E.buf, pos - 1, &last, 1);
-          if (last != '\n') {
-            joined = malloc(len + 2);
-            if (!joined) return;
-            joined[0] = '\n';
-            memcpy(joined + 1, text, len);
-            len++;
-            text = joined;
-          }
-        }
-      }
-    } else {
-      pos = buffer_line_to_offset(E.buf, (size_t)E.cy);
-    }
-  } else {
-    pos = buffer_get_offset(E.buf, E.cx, E.cy);
-    if (after_cursor) {
-      char *line = buffer_get_line(E.buf, E.cy);
-      size_t line_bytes = line ? strlen(line) : 0;
-      if ((size_t)E.cx < line_bytes)
-        pos = buffer_get_offset(E.buf,
-            (int)utf8_grapheme_next(line, line_bytes, (size_t)E.cx), E.cy);
-      free(line);
-    }
-  }
-  int old_cx = E.cx, old_cy = E.cy;
-  undo_record(&E.undo, UNDO_INSERT, pos, text, len, old_cx, old_cy);
-  buffer_insert(E.buf, pos, text, len);
-  send_collab_op((int)pos, true, text, (int)len);
-  offset_to_rowcol(pos + len, &E.cy, &E.cx);
-  free(joined);
-  mark_modified();
-  E.render.full_redraw = true;
-  update_completion_on_edit();
-}
-
-static void modal_open_line(bool below) {
-  size_t pos;
-  if (below) {
-    char *line = buffer_get_line(E.buf, E.cy);
-    size_t len = line ? strlen(line) : 0;
-    free(line);
-    pos = buffer_line_to_offset(E.buf, (size_t)E.cy) + len;
-    if (pos < buffer_total_len(E.buf)) pos++;
-  } else {
-    pos = buffer_line_to_offset(E.buf, (size_t)E.cy);
-  }
-  static const char newline = '\n';
-  undo_record(&E.undo, UNDO_INSERT, pos, &newline, 1, E.cx, E.cy);
-  buffer_insert(E.buf, pos, &newline, 1);
-  send_collab_op((int)pos, true, &newline, 1);
-  offset_to_rowcol(pos, &E.cy, &E.cx);
-  E.modal_insert_mode = true;
-  E.modal_visual_mode = false;
-  E.selection_active = false;
-  mark_modified();
-  E.render.full_redraw = true;
-}
-
-static bool modal_translate_key(int *key) {
-  if (!E.cfg.modal_editing) return false;
-  if (E.modal_insert_mode) {
-    /* A fast "Esc j" reaches us as Alt+j (input.c joins ESC with the next
-       byte). In insert mode treat it as Esc followed by the key. */
-    bool esc_then_key = *key >= KEY_ALT_BASE + 32 && *key <= KEY_ALT_BASE + 126;
-    if (*key != KEY_ESC && !esc_then_key) return false;
-    E.modal_insert_mode = false;
-    E.modal_visual_mode = false;
-    E.selection_active = false;
-    render_set_status(&E.render, "NORMAL mode");
-    E.render.full_redraw = true;
-    if (!esc_then_key) return true;
-    *key -= KEY_ALT_BASE; /* now handle it as a normal-mode key */
-  }
-
-  if (E.modal_pending) {
-    char pending = E.modal_pending;
-    E.modal_pending = 0;
-    if (pending == 'd' && *key == 'd') {
-      modal_delete_line();
-      return true;
-    }
-    if (pending == 'y' && *key == 'y') {
-      modal_yank_line();
-      return true;
-    }
-    if (pending == 'g' && *key == 'g') {
-      E.cy = 0;
-      E.cx = 0;
-      E.render.full_redraw = true;
-      return true;
-    }
-    if (*key == KEY_ESC) {
-      render_set_status(&E.render, "NORMAL mode");
-      return true;
-    }
-    render_set_status(&E.render, "Unknown modal command");
-    return true;
-  }
-
-  switch (*key) {
-    case KEY_ESC:
-      E.modal_pending = 0;
-      E.modal_visual_mode = false;
-      E.selection_active = false;
-      E.render.full_redraw = true;
-      render_set_status(&E.render, "NORMAL mode");
-      return true;
-    case 'i':
-      E.modal_insert_mode = true;
-      E.modal_visual_mode = false;
-      E.selection_active = false;
-      render_set_status(&E.render, "INSERT mode");
-      E.render.full_redraw = true;
-      return true;
-    case 'a': {
-      char *line = buffer_get_line(E.buf, E.cy);
-      if (line) {
-        size_t len = strlen(line);
-        if ((size_t)E.cx < len)
-          E.cx = (int)utf8_grapheme_next(line, len, (size_t)E.cx);
-        free(line);
-      }
-      E.modal_insert_mode = true;
-      E.modal_visual_mode = false;
-      E.selection_active = false;
-      render_set_status(&E.render, "INSERT mode");
-      E.render.full_redraw = true;
-      return true;
-    }
-    case 'I':
-      E.cx = 0;
-      E.modal_insert_mode = true;
-      E.modal_visual_mode = false;
-      E.selection_active = false;
-      render_set_status(&E.render, "INSERT mode");
-      return true;
-    case 'A':
-      E.cx = line_len(E.buf, E.cy);
-      E.modal_insert_mode = true;
-      E.modal_visual_mode = false;
-      E.selection_active = false;
-      render_set_status(&E.render, "INSERT mode");
-      return true;
-    case 'v':
-      E.modal_visual_mode = !E.modal_visual_mode;
-      E.selection_active = E.modal_visual_mode;
-      E.anchor_cx = E.cx;
-      E.anchor_cy = E.cy;
-      render_set_status(&E.render, E.modal_visual_mode ? "VISUAL mode" : "NORMAL mode");
-      E.render.full_redraw = true;
-      return true;
-    case 'h': *key = KEY_ARROW_LEFT; return false;
-    case 'j': *key = KEY_ARROW_DOWN; return false;
-    case 'k': *key = KEY_ARROW_UP; return false;
-    case 'l': *key = KEY_ARROW_RIGHT; return false;
-    case 'w': *key = KEY_WORD_RIGHT; return false;
-    case 'b': *key = KEY_WORD_LEFT; return false;
-    case '0': *key = KEY_HOME; return false;
-    case '$': *key = KEY_END; return false;
-    case 'G':
-      E.cy = (int)buffer_line_count(E.buf) - 1;
-      if (E.cy < 0) E.cy = 0;
-      E.cx = 0;
-      E.render.full_redraw = true;
-      return true;
-    case 'x':
-      if (E.modal_visual_mode && E.selection_active) {
-        cmd_delete_selection();
-        return true;
-      }
-      *key = KEY_DELETE;
-      return false;
-    case 'u': *key = KEY_CTRL_Z; return false;
-    case 'y':
-      if (E.modal_visual_mode && E.selection_active) {
-        cmd_copy_selection(NULL);
-        E.selection_active = false;
-        E.modal_visual_mode = false;
-        E.render.full_redraw = true;
-        return true;
-      }
-      E.modal_pending = 'y';
-      render_set_status(&E.render, "y pending");
-      return true;
-    case 'd':
-      if (E.modal_visual_mode && E.selection_active) {
-        cmd_delete_selection();
-        return true;
-      }
-      E.modal_pending = 'd';
-      render_set_status(&E.render, "d pending");
-      return true;
-    case 'g':
-      E.modal_pending = 'g';
-      render_set_status(&E.render, "g pending");
-      return true;
-    case 'p':
-      modal_paste_register(true);
-      return true;
-    case 'P':
-      modal_paste_register(false);
-      return true;
-    case 'o':
-      modal_open_line(true);
-      return true;
-    case 'O':
-      modal_open_line(false);
-      return true;
-    default: break;
-  }
-
-  /* Normal mode never inserts printable text; unsupported commands are safe no-ops. */
-  if ((*key >= 32 && *key < 127) || *key >= KEY_UNICODE_BASE) return true;
-  return false;
 }
 
 /* ── Guild commands ──────────────────────────────────────────── */
@@ -4579,13 +4178,42 @@ static void cmd_toggle_guild(void *ctx) {
 
 static void cmd_toggle_split(void *ctx) {
   (void)ctx;
+  bool was_split = E.split_view;
   toggle_split_view();
-  render_set_status(&E.render, E.split_view
-                                 ? "Split view — Ctrl+W changes pane"
-                                 : "Split view closed");
+  if (E.split_view && !was_split)
+    render_set_status(&E.render, "Split view — Ctrl+W changes pane");
+  else if (!E.split_view && was_split)
+    render_set_status(&E.render, "Split view closed");
 }
 
-static void cmd_guild_ping(void *ctx) {
+static void cmd_split_right(void *ctx) {
+  (void)ctx;
+  if (split_active_pane(PANE_SIDE))
+    render_set_status(&E.render, "Split right — Ctrl+W changes pane (%d panes)", E.panes.leaf_count);
+}
+static void cmd_split_down(void *ctx) {
+  (void)ctx;
+  if (split_active_pane(PANE_STACK))
+    render_set_status(&E.render, "Split down — Ctrl+W changes pane (%d panes)", E.panes.leaf_count);
+}
+static void cmd_close_pane(void *ctx) { (void)ctx; close_active_pane(); }
+static void cmd_next_pane(void *ctx) {
+  (void)ctx;
+  if (E.split_view) focus_other_pane();
+  else render_set_status(&E.render, "Only one pane");
+}
+static void cmd_focus_left(void *ctx)  { (void)ctx; focus_pane_dir(PANE_LEFT); }
+static void cmd_focus_right(void *ctx) { (void)ctx; focus_pane_dir(PANE_RIGHT); }
+static void cmd_focus_up(void *ctx)    { (void)ctx; focus_pane_dir(PANE_UP); }
+static void cmd_focus_down(void *ctx)  { (void)ctx; focus_pane_dir(PANE_DOWN); }
+static void cmd_swap_panes(void *ctx)  { (void)ctx; swap_with_next_pane(); }
+static void cmd_pane_wider(void *ctx)  { (void)ctx; resize_active_pane(PANE_SIDE, 5); }
+static void cmd_pane_narrower(void *ctx) { (void)ctx; resize_active_pane(PANE_SIDE, -5); }
+static void cmd_pane_taller(void *ctx) { (void)ctx; resize_active_pane(PANE_STACK, 5); }
+static void cmd_pane_shorter(void *ctx) { (void)ctx; resize_active_pane(PANE_STACK, -5); }
+static void cmd_zoom_pane(void *ctx)   { (void)ctx; toggle_pane_zoom(); }
+
+void cmd_guild_ping(void *ctx) {
   (void)ctx;
   if (!E.ipc.connected) {
     render_set_status(&E.render, "Not connected to forge-net");
@@ -4600,7 +4228,7 @@ static void cmd_guild_ping(void *ctx) {
   render_set_status(&E.render, "Pinged all peers at line %d", E.cy + 1);
 }
 
-static void cmd_guild_share(void *ctx) {
+void cmd_guild_share(void *ctx) {
   (void)ctx;
   if (!E.ipc.connected) {
     render_set_status(&E.render, "Not connected to forge-net");
@@ -4676,174 +4304,6 @@ static void cmd_guild_collab(void *ctx) {
     return;
   }
   render_set_status(&E.render, "Collab: use :collab <peer> in palette");
-}
-
-/* ── Send a local edit to forge-net when collab is active ──────── */
-/* Edits are byte offsets into the co-edited buffer; forge-net turns them
-   into CRDT operations. Only edits to that buffer are shared. */
-static void send_collab_op(int pos, bool is_insert, const char *text, int len) {
-  if (!E.collab_active || !E.ipc.connected || E.buf != E.collab_buf || pos < 0 || len < 0)
-    return;
-  char *copy = malloc((size_t)len + 1);
-  if (!copy) return;
-  memcpy(copy, text, (size_t)len);
-  copy[len] = '\0';
-  Str inner = {0}, outer = {0};
-  char head[64];
-  int hn = snprintf(head, sizeof(head), "{\"pos\":%d,\"is_insert\":%s,\"text\":\"", pos,
-                    is_insert ? "true" : "false");
-  bool ok = str_put(&inner, head, (size_t)hn) && str_put_esc(&inner, copy) &&
-            str_put(&inner, "\"}", 2);
-  free(copy);
-  hn = snprintf(head, sizeof(head), "{\"type\":\"COLLAB_OP\",\"session_id\":%d,\"op_json\":\"",
-                E.collab_session_id);
-  ok = ok && str_put(&outer, head, (size_t)hn) && str_put_esc(&outer, inner.p) &&
-       str_put(&outer, "\"}", 2);
-  if (ok && outer.len <= IPC_MAX_MSG_SZ)
-    ipc_send(&E.ipc, outer.p, (int)outer.len);
-  else
-    render_set_status(&E.render, "Collab: edit could not be sent");
-  free(inner.p);
-  free(outer.p);
-}
-
-/* "#rrggbb" or a common color name → RGB. */
-static bool collab_parse_color(const char *s, unsigned char rgb[3]) {
-  static const struct { const char *name, *hex; } names[] = {
-    {"cyan", "#00b7c3"}, {"magenta", "#c64fbd"}, {"pink", "#e86aa6"},
-    {"green", "#3fae5a"}, {"yellow", "#d7b62a"}, {"orange", "#e5862d"},
-    {"red", "#d6454c"}, {"blue", "#3d7fe0"}, {"purple", "#8d63d9"},
-    {"teal", "#2a9d8f"}, {"white", "#e6e6e6"},
-  };
-  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-    if (strcasecmp(s, names[i].name) == 0) { s = names[i].hex; break; }
-  if (strlen(s) != 7 || s[0] != '#') return false;
-  for (int i = 1; i < 7; i++)
-    if (!isxdigit((unsigned char)s[i])) return false;
-  for (int i = 0; i < 3; i++) {
-    char h[3] = { s[1 + 2 * i], s[2 + 2 * i], 0 };
-    rgb[i] = (unsigned char)strtol(h, NULL, 16);
-  }
-  return true;
-}
-
-/* Forget the session locally. */
-static void collab_reset(const char *why) {
-  bool was = E.collab_active;
-  E.collab_active = false;
-  E.collab_session_id = 0;
-  E.collab_buf = NULL;
-  E.collab_peer_cursor_known = false;
-  free(E.collab_snapshot);
-  E.collab_snapshot = NULL;
-  free(E.collab_incoming);
-  E.collab_incoming = NULL;
-  E.collab_incoming_len = 0;
-  if (why) {
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event), "%s", why);
-    render_set_status(&E.render, "%s%s", was ? "Collab ended: " : "", why);
-  }
-  E.collab_peer[0] = '\0';
-  E.render.full_redraw = true;
-  E.split_render.full_redraw = true;
-}
-
-/* End the session and tell the peer (through forge-net). */
-static void collab_end(const char *why) {
-  if (E.collab_session_id > 0 && E.ipc.connected) {
-    char json[96];
-    int n = snprintf(json, sizeof(json), "{\"type\":\"COLLAB_END\",\"session_id\":%d}",
-                     E.collab_session_id);
-    ipc_send(&E.ipc, json, n);
-  }
-  collab_reset(why);
-}
-
-/* Tell the peer where our cursor is: on change, at most every 120 ms. */
-static void collab_send_cursor(void) {
-  if (!E.collab_active || !E.ipc.connected || E.buf != E.collab_buf) return;
-  if (E.cy == E.collab_sent_line && E.cx == E.collab_sent_col) return;
-  struct timespec now;
-  get_time(&now);
-  long ms = (now.tv_sec - E.collab_cursor_sent.tv_sec) * 1000 +
-            (now.tv_nsec - E.collab_cursor_sent.tv_nsec) / 1000000;
-  if (ms < 120) return;
-  char color[8] = "";
-  unsigned char rgb[3];
-  if (collab_parse_color(E.cfg.guild_color, rgb))
-    snprintf(color, sizeof(color), "#%02x%02x%02x", rgb[0], rgb[1], rgb[2]);
-  char json[160];
-  int n = snprintf(json, sizeof(json),
-                   "{\"type\":\"CURSOR_SEND\",\"session_id\":%d,\"line\":%d,\"col\":%d,"
-                   "\"color\":\"%s\"}", E.collab_session_id, E.cy, E.cx, color);
-  if (ipc_send(&E.ipc, json, n)) {
-    E.collab_sent_line = E.cy;
-    E.collab_sent_col = E.cx;
-    E.collab_cursor_sent = now;
-  }
-}
-
-static void collab_begin(int session_id, const char *peer) {
-  E.collab_active = true;
-  E.collab_session_id = session_id;
-  E.collab_buf = E.buf;
-  E.collab_peer_cursor_known = false;
-  E.collab_sent_line = E.collab_sent_col = -1;
-  memset(&E.collab_cursor_sent, 0, sizeof(E.collab_cursor_sent));
-  undo_block_before(&E.undo);   /* offsets from before the session are not shared */
-  if (peer != E.collab_peer) snprintf(E.collab_peer, sizeof(E.collab_peer), "%s", peer);
-}
-
-/* Next {...} object in a JSON array starting at p (string-aware); sets *end
-   to its closing brace. NULL at the end of the array. */
-static const char *json_next_object(const char *p, const char **end) {
-  while (*p && *p != '{' && *p != ']') p++;
-  if (*p != '{') return NULL;
-  const char *start = p;
-  int depth = 0;
-  bool in_str = false;
-  for (; *p; p++) {
-    if (in_str) {
-      if (*p == '\\' && p[1]) p++;
-      else if (*p == '"') in_str = false;
-      continue;
-    }
-    if (*p == '"') in_str = true;
-    else if (*p == '{') depth++;
-    else if (*p == '}' && --depth == 0) { *end = p; return start; }
-  }
-  return NULL;
-}
-
-/* The array value of "key" in msg, positioned just after '['. */
-static const char *json_array_start(const char *msg, const char *key) {
-  char pat[64];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  const char *k = strstr(msg, pat);
-  if (!k) return NULL;
-  k += strlen(pat);
-  while (*k == ' ' || *k == ':') k++;
-  return *k == '[' ? k + 1 : NULL;
-}
-
-static void guild_chat_push(const char *from, const char *text, bool dm) {
-  if (E.guild_chat_count == GUILD_CHAT_LOG) {
-    memmove(&E.guild_chat[0], &E.guild_chat[1],
-            sizeof(E.guild_chat[0]) * (GUILD_CHAT_LOG - 1));
-    E.guild_chat_count--;
-  }
-  int i = E.guild_chat_count++;
-  snprintf(E.guild_chat[i].from, sizeof(E.guild_chat[i].from), "%s", from);
-  snprintf(E.guild_chat[i].text, sizeof(E.guild_chat[i].text), "%s", text);
-  render_sanitize_text(E.guild_chat[i].from);
-  render_sanitize_text(E.guild_chat[i].text);
-  E.guild_chat[i].dm = dm;
-}
-
-static void guild_request_status(void) {
-  if (!E.ipc.connected) return;
-  const char *json = "{\"type\":\"GUILD_STATUS\"}";
-  ipc_send(&E.ipc, json, (int)strlen(json));
 }
 
 /* Worker edits enter through the same buffer, undo, and collaboration path as
@@ -5221,7 +4681,7 @@ static void scripts_refresh_if_moved(void) {
   fs_vm_refresh_widgets(&E.scripts);
 }
 
-static void invite_accept_submit(const char *code) {
+void invite_accept_submit(const char *code) {
   char clean[PROMPT_INPUT_MAX];
   size_t n = 0;
   for (; *code && n + 1 < sizeof(clean); code++)   /* drop pasted whitespace */
@@ -5231,1708 +4691,6 @@ static void invite_accept_submit(const char *code) {
   else if (!n) render_set_status(&E.render, "No invite code given");
   else if (ipc_send_kv("INVITE_ACCEPT", "code", clean, NULL))
     render_set_status(&E.render, "Checking invite...");
-}
-
-/* ── Guild Layer colon-command dispatcher ──────────────────────── */
-static void handle_guild_command(const char *cmd) {
-  if (strncmp(cmd, ":trust accept ", 14) == 0) {
-    char fingerprint[96] = "";
-    if (sscanf(cmd + 14, "%95s", fingerprint) == 1 && E.ipc.connected &&
-        ipc_send_kv("TRUST_ACCEPT", "fingerprint", fingerprint, NULL)) {
-      render_set_status(&E.render, "Trust approval sent; reconnect to peer");
-    } else {
-      render_set_status(&E.render, "Usage: :trust accept <full fingerprint>");
-    }
-    return;
-  }
-
-  /* :invite accept [code] — trust a peer from their invite code. Codes are
-     longer than the palette holds, so without one a prompt takes the paste. */
-  if (strcmp(cmd, ":invite accept") == 0 || strncmp(cmd, ":invite accept ", 15) == 0) {
-    const char *code = cmd + 14;
-    while (*code == ' ') code++;
-    if (*code) invite_accept_submit(code);
-    else prompt_open_text(&E.prompt, PK_INVITE_ACCEPT, 0, "Paste the invite code:", "");
-    return;
-  }
-
-  /* :invite [host:port] — make a code others can accept */
-  if (strcmp(cmd, ":invite") == 0 || strncmp(cmd, ":invite ", 8) == 0) {
-    const char *addr = cmd + 7;
-    while (*addr == ' ') addr++;
-    if (!E.ipc.connected) {
-      render_set_status(&E.render, "Not connected to forge-net");
-    } else if (*addr) {
-      ipc_send_kv("INVITE_CREATE", "addr", addr, NULL);
-    } else {
-      const char *json = "{\"type\":\"INVITE_CREATE\"}";
-      ipc_send(&E.ipc, json, (int)strlen(json));
-    }
-    return;
-  }
-
-  /* :collab <peer> — start collab session with peer */
-  if (strcmp(cmd, ":collab_accept") == 0) {
-    if (E.collab_active) {
-      render_set_status(&E.render, "Already co-editing with %s (:collab_end first)", E.collab_peer);
-    } else if (E.collab_session_id > 0 && E.collab_incoming && E.ipc.connected) {
-      /* Open the peer's document first: accept only once it is shown. */
-      Buffer *nb = buffer_new(E.collab_incoming, E.collab_incoming_len);
-      save_active_buffer();
-      int gi = nb ? add_buffer(nb, NULL) : -1;
-      if (gi < 0) {
-        if (nb) buffer_free(nb);
-        render_set_status(&E.render, "Collab: too many open buffers");
-        return;
-      }
-      load_buffer(gi);
-      snprintf(E.buffers[gi].scratch_title, sizeof(E.buffers[gi].scratch_title),
-               "collab · %.30s", E.collab_peer);
-      if (g_plugin_ctx) g_plugin_ctx->buf = E.buf;
-      char json[96];
-      int len = snprintf(json, sizeof(json),
-          "{\"type\":\"COLLAB_ACCEPT\",\"session_id\":%d}", E.collab_session_id);
-      ipc_send(&E.ipc, json, len);
-      collab_begin(E.collab_session_id, E.collab_peer);
-      free(E.collab_incoming);
-      E.collab_incoming = NULL;
-      E.render.full_redraw = true;
-      render_set_status(&E.render, "✦ COLLAB — joining %s's session", E.collab_peer);
-    } else {
-      render_set_status(&E.render, "No pending collab request");
-    }
-    return;
-  }
-
-  if (strcmp(cmd, ":collab_decline") == 0) {
-    if (!E.collab_active && E.collab_session_id > 0 && E.collab_incoming && E.ipc.connected) {
-      char json[96];
-      int len = snprintf(json, sizeof(json),
-          "{\"type\":\"COLLAB_DECLINE\",\"session_id\":%d}", E.collab_session_id);
-      ipc_send(&E.ipc, json, len);
-      collab_reset("Declined the collab request");
-    } else {
-      render_set_status(&E.render, "No pending collab request");
-    }
-    return;
-  }
-
-  if (strcmp(cmd, ":collab_end") == 0) {
-    if (E.collab_active || E.collab_session_id > 0)
-      collab_end("you ended the session");
-    else
-      render_set_status(&E.render, "No collab session");
-    return;
-  }
-
-  if (strncmp(cmd, ":collab ", 8) == 0) {
-    const char *peer = cmd + 8;
-    while (*peer == ' ') peer++;
-    if (!E.ipc.connected) {
-      render_set_status(&E.render, "Not connected to forge-net");
-    } else if (E.collab_active) {
-      render_set_status(&E.render, "Already co-editing with %s (:collab_end first)", E.collab_peer);
-    } else if (*peer) {
-      char *text = buffer_get_text(E.buf);
-      if (text && strlen(text) < 700 * 1024 &&
-          ipc_send_kv("COLLAB_START", "peer", peer, "file",
-                      E.filepath ? E.filepath : "", "text", text, NULL)) {
-        free(E.collab_snapshot);
-        E.collab_snapshot = text;
-        E.collab_buf = E.buf;   /* the buffer the request is for */
-        E.collab_session_id = 0;
-        snprintf(E.collab_peer, sizeof(E.collab_peer), "%s", peer);
-        render_set_status(&E.render, "Collab request sent to %s", peer);
-      } else {
-        free(text);
-        render_set_status(&E.render,
-                          "Collab: buffer too large (700KB) or send failed");
-      }
-    }
-    return;
-  }
-
-  if (strncmp(cmd, ":ping", 5) == 0) {
-    const char *target = cmd + 5;
-    while (*target == ' ') target++;
-    if (!*target) target = "all";
-    cmd_guild_ping(NULL);
-    return;
-  }
-
-  if (strcmp(cmd, ":share") == 0) {
-    cmd_guild_share(NULL);
-    return;
-  }
-
-  if (strncmp(cmd, ":grab ", 6) == 0) {
-    /* :grab <peer> <file> */
-    char peer[64] = "", file[128] = "";
-    if (sscanf(cmd + 6, "%63s %127s", peer, file) >= 2 && E.ipc.connected) {
-      ipc_send_kv("FILE_GRAB", "from", peer, "name", file, NULL);
-      render_set_status(&E.render, "Grabbing %s from %s...", file, peer);
-    } else {
-      render_set_status(&E.render, "Usage: :grab <peer> <file>");
-    }
-    return;
-  }
-
-  if (strncmp(cmd, ":drop ", 6) == 0) {
-    const char *file = cmd + 6;
-    while (*file == ' ') file++;
-    if (*file && E.ipc.connected) {
-      ipc_send_kv("FILE_DROP", "name", file, NULL);
-      render_set_status(&E.render, "Dropped: %s", file);
-    }
-    return;
-  }
-
-  if (strncmp(cmd, ":save ", 6) == 0) {
-    const char *path = cmd + 6;
-    while (*path == ' ') path++;
-    if (*path) {
-      /* Copy path into the BufferEntry's stable storage to avoid
-         dangling pointer after palette input is cleared. */
-      BufferEntry *be = &E.buffers[E.active_buf];
-      snprintf(be->filepath, sizeof(be->filepath), "%s", path);
-      E.filepath = be->filepath;
-      cmd_save(NULL);
-    } else {
-      render_set_status(&E.render, "Usage: :save <path>");
-    }
-    return;
-  }
-
-  if (strncmp(cmd, ":chat ", 6) == 0) {
-    const char *text = cmd + 6;
-    while (*text == ' ') text++;
-    if (*text && E.ipc.connected) {
-      ipc_send_kv("CHAT_SEND", "guild", "", "text", text, NULL);
-      guild_chat_push(E.guild_handle[0] ? E.guild_handle : "you", text, false);
-      render_set_status(&E.render, "Chat: %s", text);
-      E.render.full_redraw = true;
-    }
-    return;
-  }
-
-  /* :dm <peer> <text> — a private message */
-  if (strncmp(cmd, ":dm ", 4) == 0) {
-    char peer[64] = "";
-    int used = 0;
-    const char *text = NULL;
-    if (sscanf(cmd + 4, " %63s %n", peer, &used) == 1 && used > 0) text = cmd + 4 + used;
-    if (!text || !*text) {
-      render_set_status(&E.render, "Usage: :dm <peer> <text>");
-    } else if (!E.ipc.connected) {
-      render_set_status(&E.render, "Not connected to forge-net");
-    } else if (ipc_send_kv("DM_SEND", "target", peer, "text", text, NULL)) {
-      char to[80];
-      snprintf(to, sizeof(to), "to %s", peer);
-      guild_chat_push(to, text, true);
-      render_set_status(&E.render, "DM to %s: %s", peer, text);
-      E.render.full_redraw = true;
-    }
-    return;
-  }
-
-  render_set_status(&E.render, "Unknown guild command: %s", cmd);
-}
-
-static void handle_net_message(const char *msg) {
-  char type[64];
-  if (!json_get_string(msg, "type", type, sizeof(type)))
-    return;
-
-  if (strcmp(type, "GUILD_STATUS_RESP") == 0) {
-    json_get_string(msg, "guild_name", E.guild_name, sizeof(E.guild_name));
-    json_get_string(msg, "my_handle", E.guild_handle, sizeof(E.guild_handle));
-    json_get_int(msg, "peer_count", &E.guild_peer_count);
-
-    /* The "peers" array: handle, current_file and online per peer */
-    E.guild_peer_handle_count = 0;
-    int online = 0;
-    bool has_online = false;
-    const char *p = json_array_start(msg, "peers");
-    const char *obj, *obj_end;
-    while (p && E.guild_peer_handle_count < MAX_GUILD_PEERS &&
-           (obj = json_next_object(p, &obj_end))) {
-      size_t obj_len = (size_t)(obj_end - obj + 1);
-      char obj_buf[1024];
-      p = obj_end + 1;
-      if (obj_len >= sizeof(obj_buf)) continue;
-      memcpy(obj_buf, obj, obj_len);
-      obj_buf[obj_len] = '\0';
-      int idx = E.guild_peer_handle_count;
-      if (!json_get_string(obj_buf, "handle", E.guild_peer_handles[idx],
-                           sizeof(E.guild_peer_handles[idx])))
-        continue;
-      if (!json_get_string(obj_buf, "current_file", E.guild_peer_files[idx],
-                           sizeof(E.guild_peer_files[idx])))
-        E.guild_peer_files[idx][0] = '\0';
-      render_sanitize_text(E.guild_peer_handles[idx]);
-      render_sanitize_text(E.guild_peer_files[idx]);
-      bool on = true;
-      if (json_get_bool(obj_buf, "online", &on)) has_online = true;
-      E.guild_peer_online[idx] = on;
-      if (on) online++;
-      E.guild_peer_handle_count++;
-    }
-    if (has_online) E.guild_peer_count = online;
-
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event), "%d peer%s online",
-             E.guild_peer_count, E.guild_peer_count == 1 ? "" : "s");
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "CHAT_RECV") == 0 || strcmp(type, "DM_RECV") == 0) {
-    char from[64] = "", text[192] = "";
-    json_get_string(msg, "from", from, sizeof(from));
-    json_get_string(msg, "text", text, sizeof(text));
-    bool dm = strcmp(type, "DM_RECV") == 0;
-    guild_chat_push(from, text, dm);
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event), "%s%s: %s",
-             dm ? "(dm) " : "", from, text);
-    render_set_status(&E.render, "%s", E.guild_last_event);
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "CHAT_HISTORY") == 0) {
-    /* Sent on connect: replaces the log (a reconnect resends it all). */
-    E.guild_chat_count = 0;
-    const char *p = json_array_start(msg, "messages");
-    const char *obj, *obj_end;
-    while (p && (obj = json_next_object(p, &obj_end))) {
-      size_t obj_len = (size_t)(obj_end - obj + 1);
-      char *o = malloc(obj_len + 1);
-      p = obj_end + 1;
-      if (!o) break;
-      memcpy(o, obj, obj_len);
-      o[obj_len] = '\0';
-      char from[64] = "", text[192] = "";
-      bool dm = false;
-      json_get_string(o, "from", from, sizeof(from));
-      json_get_string(o, "text", text, sizeof(text));
-      json_get_bool(o, "dm", &dm);
-      guild_chat_push(from, text, dm);
-      free(o);
-    }
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "PEER_ONLINE") == 0 || strcmp(type, "PEER_OFFLINE") == 0) {
-    char handle[64] = "peer";
-    json_get_string(msg, "handle", handle, sizeof(handle));
-    bool on = strcmp(type, "PEER_ONLINE") == 0;
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event), "@%s %s", handle,
-             on ? "came online" : "went offline");
-    render_set_status(&E.render, "%s", E.guild_last_event);
-    guild_request_status();
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "INVITE_ACCEPTED") == 0) {
-    char handle[64] = "peer", fp[128] = "";
-    json_get_string(msg, "handle", handle, sizeof(handle));
-    json_get_string(msg, "fingerprint", fp, sizeof(fp));
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-             "Added @%s; fingerprint %.47s", handle, fp);
-    render_set_status(&E.render, "%s", E.guild_last_event);
-    guild_request_status();
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "PING_RECV") == 0) {
-    char from[64], file[128];
-    int line = 0;
-    json_get_string(msg, "from", from, sizeof(from));
-    json_get_string(msg, "file", file, sizeof(file));
-    json_get_int(msg, "line", &line);
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-             "Ping from %s: %s:%d", from, file, line);
-    render_set_status(&E.render, "%s", E.guild_last_event);
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "COLLAB_REQUEST") == 0) {
-    /* Incoming collab request from a peer */
-    char from[64], file[128];
-    int session_id = 0;
-    json_get_string(msg, "from", from, sizeof(from));
-    json_get_string(msg, "file", file, sizeof(file));
-    json_get_int(msg, "session_id", &session_id);
-    if (E.collab_active || (E.collab_snapshot && E.collab_session_id == 0)) {
-      /* busy: say no rather than leave the peer waiting */
-      char json[96];
-      int n = snprintf(json, sizeof(json),
-                       "{\"type\":\"COLLAB_DECLINE\",\"session_id\":%d}", session_id);
-      ipc_send(&E.ipc, json, n);
-      snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-               "Declined %s's collab request (busy)", from);
-      render_sanitize_text(E.guild_last_event);
-      E.render.full_redraw = true;
-      return;
-    }
-    E.collab_session_id = session_id;
-    snprintf(E.collab_peer, sizeof(E.collab_peer), "%s", from);
-    free(E.collab_incoming);
-    E.collab_incoming = malloc(strlen(msg) + 1);
-    E.collab_incoming_len = 0;
-    if (E.collab_incoming &&
-        json_get_string(msg, "initial_text", E.collab_incoming, strlen(msg) + 1))
-      E.collab_incoming_len = strlen(E.collab_incoming);
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-             "Collab request from %s on %s — :collab_accept or :collab_decline", from, file);
-    render_sanitize_text(E.guild_last_event);
-    render_set_status(&E.render, "%s", E.guild_last_event);
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "COLLAB_ACCEPTED") == 0) {
-    int session_id = 0;
-    char peer[64] = "";
-    json_get_int(msg, "session_id", &session_id);
-    json_get_string(msg, "peer", peer, sizeof(peer));
-    if (!E.collab_snapshot) {
-      /* our own acceptance echoed back (responder side) */
-      if (session_id == E.collab_session_id && E.collab_active) {
-        snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-                 "Collab active with %s", E.collab_peer);
-        E.render.full_redraw = true;
-      }
-      return;
-    }
-    /* The peer accepted our request: the buffer must still be the one we
-       offered, unchanged, and still open. */
-    Buffer *target = E.collab_buf;
-    bool open = false;
-    for (int i = 0; i < E.buffer_count && target; i++)
-      if ((i == E.active_buf ? E.buf : E.buffers[i].buf) == target) open = true;
-    char *cur_text = open ? buffer_get_text(target) : NULL;
-    bool same = cur_text && strcmp(cur_text, E.collab_snapshot) == 0;
-    free(cur_text);
-    E.collab_session_id = session_id;
-    snprintf(E.collab_peer, sizeof(E.collab_peer), "%s", peer);
-    if (!same || target != E.buf) {
-      collab_end(!open ? "the buffer was closed before the peer accepted"
-                 : !same ? "the buffer changed before the peer accepted; run :collab again"
-                         : "switch back to the shared buffer and run :collab again");
-      return;
-    }
-    free(E.collab_snapshot);
-    E.collab_snapshot = NULL;
-    collab_begin(session_id, E.collab_peer);
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-             "Collab active with %s", E.collab_peer);
-    render_set_status(&E.render, "✦ COLLAB ACTIVE with %s", E.collab_peer);
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "COLLAB_DECLINED") == 0) {
-    int session_id = 0;
-    json_get_int(msg, "session_id", &session_id);
-    if (E.collab_snapshot && !E.collab_active) {
-      collab_reset("Collab request declined");
-    } else if (session_id == E.collab_session_id) {
-      collab_reset("Collab request declined");
-    }
-  } else if (strcmp(type, "COLLAB_ENDED") == 0) {
-    int session_id = 0;
-    char reason[160] = "the session ended";
-    char peer[64] = "";
-    json_get_int(msg, "session_id", &session_id);
-    json_get_string(msg, "reason", reason, sizeof(reason));
-    json_get_string(msg, "peer", peer, sizeof(peer));
-    bool our_request = E.collab_snapshot && !E.collab_active &&
-                       strcmp(peer, E.collab_peer) == 0;
-    if ((session_id == E.collab_session_id && session_id > 0) || our_request)
-      collab_reset(reason);
-  } else if (strcmp(type, "CURSOR_REMOTE") == 0) {
-    int session_id = 0, line = -1, col = -1;
-    char color[16] = "";
-    json_get_int(msg, "session_id", &session_id);
-    json_get_int(msg, "line", &line);
-    json_get_int(msg, "col", &col);
-    json_get_string(msg, "color", color, sizeof(color));
-    if (E.collab_active && session_id == E.collab_session_id && line >= 0 && col >= 0) {
-      E.collab_peer_cursor_line = line;
-      E.collab_peer_cursor_col = col;
-      E.collab_peer_cursor_known = true;
-      E.collab_peer_has_color = color[0] && collab_parse_color(color, E.collab_peer_rgb);
-      E.render.full_redraw = true;
-      E.split_render.full_redraw = true;
-    }
-  } else if (strcmp(type, "CRDT_REMOTE") == 0) {
-    /* A collaborator's edit: {"pos":byte offset,"is_insert":bool,
-       "text_len":bytes,"text":"..."} for the co-edited buffer. */
-    int session_id = 0;
-    json_get_int(msg, "session_id", &session_id);
-    if (session_id != E.collab_session_id || !E.collab_active) return;
-    size_t mlen = strlen(msg);
-    char *op_json = malloc(mlen + 1);
-    if (!op_json || !json_get_string(msg, "op_json", op_json, mlen + 1)) {
-      free(op_json);
-      return;
-    }
-    int pos = 0, text_len = -1;
-    bool is_insert = false;
-    char text[1024] = "";
-    json_get_int(op_json, "pos", &pos);
-    json_get_int(op_json, "text_len", &text_len);
-    json_get_bool(op_json, "is_insert", &is_insert);
-    json_get_string(op_json, "text", text, sizeof(text));
-    free(op_json);
-
-    /* The co-edited buffer, active or not */
-    bool active = E.collab_buf == E.buf;
-    BufferEntry *be = NULL;
-    for (int i = 0; i < E.buffer_count && !active; i++)
-      if (i != E.active_buf && E.buffers[i].buf == E.collab_buf) be = &E.buffers[i];
-    if (!active && !be) {
-      collab_end("the shared buffer is no longer open");
-      return;
-    }
-    Buffer *b = E.collab_buf;
-    size_t total = buffer_total_len(b);
-    if (pos < 0 || (size_t)pos > total) return;
-    size_t len = is_insert ? strlen(text)
-               : (text_len > 0 ? (size_t)text_len : (text[0] ? strlen(text) : 1));
-    if (!is_insert && (size_t)pos + len > total) len = total - (size_t)pos;
-    if (len == 0) return;
-
-    int *cx = active ? &E.cx : &be->cx, *cy = active ? &E.cy : &be->cy;
-    size_t cur = buffer_get_offset(b, *cx, *cy);
-    if (is_insert) {
-      buffer_insert(b, (size_t)pos, text, len);
-      if ((size_t)pos <= cur) cur += len;
-    } else {
-      buffer_delete(b, (size_t)pos, len);
-      if ((size_t)pos < cur) cur -= cur - (size_t)pos < len ? cur - (size_t)pos : len;
-    }
-    size_t row = buffer_offset_to_line(b, cur);
-    *cy = (int)row;
-    *cx = (int)(cur - buffer_line_to_offset(b, row));
-    /* earlier undo entries no longer line up with the text */
-    undo_block_before(active ? &E.undo : &be->undo);
-    if (active) {
-      mark_modified();
-      gutter_invalidate();
-    } else {
-      be->modified = true;
-      be->lsp_dirty = true;
-    }
-    /* the peer is typing here; its next cursor report refines this */
-    {
-      size_t at = is_insert ? (size_t)pos + len : (size_t)pos;
-      size_t prow = buffer_offset_to_line(b, at);
-      E.collab_peer_cursor_line = (int)prow;
-      E.collab_peer_cursor_col = (int)(at - buffer_line_to_offset(b, prow));
-      E.collab_peer_cursor_known = true;
-    }
-    E.render.full_redraw = true;
-    E.split_render.full_redraw = true;
-  } else if (strcmp(type, "FILE_RECEIVED") == 0) {
-    char from[64] = "", name[128] = "";
-    int size = 0;
-    json_get_string(msg, "from", from, sizeof(from));
-    json_get_string(msg, "name", name, sizeof(name));
-    json_get_int(msg, "size", &size);
-    size_t mlen = strlen(msg);
-    char *b64 = malloc(mlen + 1);
-    if (b64 && json_get_string(msg, "data_b64", b64, mlen + 1) && b64[0]) {
-      size_t dlen = 0;
-      unsigned char *dec = base64_decode_bytes(b64, &dlen);
-      if (dec) {
-        /* Straight into a scratch buffer: no temp file, no stack array. */
-        Buffer *grabbed = buffer_new((const char *)dec, dlen);
-        save_active_buffer();
-        int gi = add_buffer(grabbed, NULL);
-        if (gi >= 0) {
-          load_buffer(gi);
-          if (g_plugin_ctx) g_plugin_ctx->buf = E.buf;
-          E.modified = false;
-          render_set_status(&E.render, "Grabbed: %s from %s (%zu bytes)", name,
-                            from, dlen);
-        } else {
-          buffer_free(grabbed);
-          render_set_status(&E.render, "Too many open buffers to open %s", name);
-        }
-        free(dec);
-      }
-    } else {
-      snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-               "File from %s: %s (%d bytes)", from, name, size);
-      render_set_status(&E.render, "%s", E.guild_last_event);
-    }
-    free(b64);
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "INVITE_CREATED") == 0) {
-    char fp[128] = "";
-    size_t mlen = strlen(msg);
-    char *code = malloc(mlen + 1);
-    json_get_string(msg, "fingerprint", fp, sizeof(fp));
-    if (code && json_get_string(msg, "code", code, mlen + 1) && code[0]) {
-      /* The code is long: show it in a scratch buffer to copy from. */
-      Str t = {0};
-      const char *intro =
-          "Guild invite\n\n"
-          "Send this code to the person you want to work with. They run\n"
-          "  :invite accept <code>\n"
-          "and check that the fingerprint below matches what you tell them.\n\n"
-          "Fingerprint: ";
-      bool ok = str_put(&t, intro, strlen(intro)) && str_put(&t, fp, strlen(fp)) &&
-                str_put(&t, "\n\n", 2) && str_put(&t, code, strlen(code)) &&
-                str_put(&t, "\n", 1);
-      Buffer *nb = ok ? buffer_new(t.p, t.len) : NULL;
-      free(t.p);
-      if (nb) {
-        save_active_buffer();
-        int gi = add_buffer(nb, NULL);
-        if (gi >= 0) {
-          load_buffer(gi);
-          snprintf(E.buffers[gi].scratch_title, sizeof(E.buffers[gi].scratch_title),
-                   "Guild invite");
-          if (g_plugin_ctx) g_plugin_ctx->buf = E.buf;
-          E.cy = 8;
-          E.cx = 0;
-        } else {
-          buffer_free(nb);
-        }
-      }
-    }
-    free(code);
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-             "Invite created; fingerprint %.60s", fp);
-    render_set_status(&E.render, "%s", E.guild_last_event);
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "TRUST_WARNING") == 0) {
-    char handle[64] = "peer", expected[96] = "", received[96] = "";
-    json_get_string(msg, "handle", handle, sizeof(handle));
-    json_get_string(msg, "expected", expected, sizeof(expected));
-    json_get_string(msg, "received", received, sizeof(received));
-    if (expected[0]) {
-      snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-               "KEY CHANGE for %s: expected %.40s got %.40s", handle,
-               expected, received);
-      render_set_status(&E.render, "forge-net: %s", E.guild_last_event);
-    } else {
-      snprintf(E.guild_last_event, sizeof(E.guild_last_event),
-               "Untrusted %s; fingerprint %.47s; verify then :trust accept %.47s",
-               handle, received, received);
-      render_set_status(&E.render, "%s", E.guild_last_event);
-    }
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "TRUST_ACCEPTED") == 0) {
-    char handle[64] = "peer";
-    json_get_string(msg, "handle", handle, sizeof(handle));
-    render_set_status(&E.render, "Trusted peer %s", handle);
-    E.render.full_redraw = true;
-  } else if (strcmp(type, "ERROR") == 0) {
-    char text[192];
-    json_get_string(msg, "message", text, sizeof(text));
-    snprintf(E.guild_last_event, sizeof(E.guild_last_event), "%s", text);
-    render_set_status(&E.render, "forge-net: %s", text);
-    E.render.full_redraw = true;
-  }
-}
-
-/* ── Guild panel rendering ───────────────────────────────────── */
-
-static void render_guild_panel(Rect rc) {
-  ForgeTheme *t = E.render.theme;
-  if (!t || rc.w < 16 || rc.h < 3)
-    return;
-
-  int panel_width = rc.w;
-  int panel_x = rc.col;
-  int top = rc.row;
-  int panel_height = rc.h;
-  char buf[12288];
-  int blen = 0;
-#define GP(...) do { int _n = snprintf(buf + blen, sizeof(buf) - (size_t)blen, __VA_ARGS__); \
-                     if (_n > 0 && blen + _n < (int)sizeof(buf)) blen += _n; } while (0)
-  /* Row k of the panel (0-based), cleared to the panel background */
-#define GROW(k) do { GP("\x1b[%d;%dH\x1b[0m\x1b[48;2;%u;%u;%um%*s\x1b[%d;%dH", top + (k), panel_x, \
-                        t->gutter_bg.r, t->gutter_bg.g, t->gutter_bg.b, panel_width, "", \
-                        top + (k), panel_x); } while (0)
-  int text_w = panel_width - 2;
-
-  for (int y = 0; y < panel_height; y++) GROW(y);
-
-  const char *guild_name = E.guild_name[0] ? E.guild_name : E.cfg.guild_name;
-  const char *handle = E.guild_handle[0] ? E.guild_handle : E.cfg.guild_handle;
-
-  GROW(0);
-  GP("\x1b[38;2;%u;%u;%um\x1b[1m GUILD: %.*s\x1b[22m", t->accent.r, t->accent.g, t->accent.b,
-     text_w - 8 > 0 ? text_w - 8 : 0, guild_name[0] ? guild_name : "local");
-  GROW(1);
-  GP("\x1b[38;2;%u;%u;%um %s", t->gutter_fg.r, t->gutter_fg.g, t->gutter_fg.b,
-     E.ipc.connected ? "\xe2\x97\x8f Connected" : "\xe2\x97\x8b Disconnected");
-  if (panel_height > 2) {
-    GROW(2);
-    GP("\x1b[38;2;%u;%u;%um @%.*s  %d online", t->gutter_fg.r, t->gutter_fg.g, t->gutter_fg.b,
-       text_w - 12 > 0 ? text_w - 12 : 0, handle[0] ? handle : "anon", E.guild_peer_count);
-  }
-  int y = 3;
-  if (y < panel_height) {
-    GROW(y);
-    GP("\x1b[38;2;%u;%u;%um", t->gutter_fg.r, t->gutter_fg.g, t->gutter_fg.b);
-    for (int i = 0; i < panel_width; i++) GP("\xe2\x94\x80");
-    y++;
-  }
-  int help_rows = panel_height >= 14 ? 4 : 0;
-  int limit = panel_height - help_rows;
-  if (y < limit) {
-    GROW(y);
-    GP("\x1b[38;2;%u;%u;%um\x1b[1m Peers\x1b[22m", t->statusbar_fg.r, t->statusbar_fg.g,
-       t->statusbar_fg.b);
-    y++;
-  }
-  if (E.guild_peer_handle_count > 0 && E.ipc.connected) {
-    int room = limit - y - 3;
-    if (room < 1) room = 1;
-    int max_show = E.guild_peer_handle_count < room ? E.guild_peer_handle_count : room;
-    for (int i = 0; i < max_show && y < limit; i++, y++) {
-      const char *file = E.guild_peer_files[i];
-      const char *basename = "";
-      if (file[0]) {
-        basename = strrchr(file, '/');
-        basename = basename ? basename + 1 : file;
-      }
-      GROW(y);
-      bool on = E.guild_peer_online[i];
-      const ThemeColor *pc = on ? &t->fg : &t->comment;
-      GP("\x1b[38;2;%u;%u;%um  %s @%.16s", pc->r, pc->g, pc->b,
-         on ? "\xe2\x97\x8f" : "\xe2\x97\x8b", E.guild_peer_handles[i]);
-      if (E.collab_active && strcmp(E.guild_peer_handles[i], E.collab_peer) == 0)
-        GP("\x1b[38;2;%u;%u;%um \xe2\x9c\xa6", t->accent.r, t->accent.g, t->accent.b);
-      if (basename[0])
-        GP("\x1b[38;2;%u;%u;%um %.12s", t->comment.r, t->comment.g, t->comment.b, basename);
-    }
-    if (E.guild_peer_handle_count > max_show && y < limit) {
-      GROW(y);
-      GP("\x1b[38;2;%u;%u;%um  \xe2\x80\xa6 +%d more", t->comment.r, t->comment.g, t->comment.b,
-         E.guild_peer_handle_count - max_show);
-      y++;
-    }
-  } else if (y < limit) {
-    GROW(y);
-    GP("\x1b[38;2;%u;%u;%um  %s", t->comment.r, t->comment.g, t->comment.b,
-       E.ipc.connected ? "No peers online" : "Waiting for forge-net...");
-    y++;
-  }
-  if (y + 1 < limit) {
-    y++;
-    GROW(y);
-    GP("\x1b[38;2;%u;%u;%um\x1b[1m Activity\x1b[22m", t->statusbar_fg.r, t->statusbar_fg.g,
-       t->statusbar_fg.b);
-    y++;
-    GROW(y);
-    {
-      char ev[sizeof(E.guild_last_event)];
-      snprintf(ev, sizeof(ev), "%s",
-               E.guild_last_event[0] ? E.guild_last_event : "No network events yet");
-      render_sanitize_text(ev);
-      int w = text_w - 2 > 0 ? text_w - 2 : 0;
-      GP("\x1b[38;2;%u;%u;%um  %.*s", t->comment.r, t->comment.g, t->comment.b,
-         (int)utf8_byte_col(ev, strlen(ev), (size_t)w), ev);
-    }
-    y++;
-  }
-  /* Chat: the newest messages that fit, oldest at the top */
-  if (y + 2 < limit && E.guild_chat_count > 0) {
-    y++;
-    GROW(y);
-    GP("\x1b[38;2;%u;%u;%um\x1b[1m Chat\x1b[22m", t->statusbar_fg.r, t->statusbar_fg.g,
-       t->statusbar_fg.b);
-    y++;
-    int room = limit - y;
-    int first = E.guild_chat_count > room ? E.guild_chat_count - room : 0;
-    for (int i = first; i < E.guild_chat_count && y < limit; i++, y++) {
-      const char *from = E.guild_chat[i].from, *text = E.guild_chat[i].text;
-      int w = text_w - 2 > 0 ? text_w - 2 : 0;
-      int fw = (int)utf8_display_width(from, strlen(from)) + 1 + (E.guild_chat[i].dm ? 5 : 0);
-      if (fw > w / 2) fw = w / 2;
-      int rest = w - fw - 1 > 0 ? w - fw - 1 : 0;
-      GROW(y);
-      GP("\x1b[38;2;%u;%u;%um  %s%.*s:", t->accent.r, t->accent.g, t->accent.b,
-         E.guild_chat[i].dm ? "(dm) " : "",
-         (int)utf8_byte_col(from, strlen(from), (size_t)(fw > 6 ? fw - 1 : 5)), from);
-      GP("\x1b[38;2;%u;%u;%um %.*s", t->fg.r, t->fg.g, t->fg.b,
-         (int)utf8_byte_col(text, strlen(text), (size_t)rest), text);
-    }
-  }
-  if (help_rows) {
-    int hr = panel_height - help_rows;
-    GROW(hr);
-    GP("\x1b[38;2;%u;%u;%um", t->gutter_fg.r, t->gutter_fg.g, t->gutter_fg.b);
-    for (int i = 0; i < panel_width; i++) GP("\xe2\x94\x80");
-    GROW(hr + 1);
-    GP("\x1b[38;2;%u;%u;%um :invite :ping  :share  :collab", t->comment.r, t->comment.g, t->comment.b);
-    GROW(hr + 2);
-    GP("\x1b[38;2;%u;%u;%um :grab  :drop   :chat  :collab_end", t->comment.r, t->comment.g, t->comment.b);
-    GROW(hr + 3);
-    GP("\x1b[38;2;%u;%u;%um Ctrl+G to close", t->comment.r, t->comment.g, t->comment.b);
-  }
-  GP("\x1b[0m");
-#undef GROW
-#undef GP
-  if (blen > 0)
-    (void)write(STDOUT_FILENO, buf, (size_t)blen);
-}
-
-/* ── Find References panel ───────────────────────────────────── */
-
-static char *get_file_line(const char *path, int line_idx) {
-  /* 1. Check if already open in a buffer */
-  for (int i = 0; i < E.buffer_count; i++) {
-    if (E.buffers[i].filepath[0]) {
-      char abs_existing[1024];
-      if (realpath(E.buffers[i].filepath, abs_existing) && strcmp(abs_existing, path) == 0) {
-        return buffer_get_line(E.buffers[i].buf, line_idx);
-      }
-    }
-  }
-
-  /* 2. Read from disk */
-  FILE *f = fopen(path, "r");
-  if (!f) return NULL;
-
-  char *line = NULL;
-  size_t len = 0;
-  ssize_t read_bytes;
-  int current = 0;
-
-  while ((read_bytes = getline(&line, &len, f)) != -1) {
-    if (current == line_idx) {
-      /* Remove trailing newline characters */
-      while (read_bytes > 0 && (line[read_bytes - 1] == '\n' || line[read_bytes - 1] == '\r')) {
-        line[read_bytes - 1] = '\0';
-        read_bytes--;
-      }
-      fclose(f);
-      return line;
-    }
-    current++;
-  }
-
-  free(line);
-  fclose(f);
-  return NULL;
-}
-
-static void render_references_panel(Rect rc) {
-  if (!E.refs_panel_visible || !E.lsp || E.lsp->references.count <= 0) return;
-
-  ForgeTheme *t = E.render.theme;
-  if (!t || rc.h < 2) return;
-
-  int panel_row = rc.row;
-  int width = rc.w;
-  int total_refs = E.lsp->references.count;
-  int visible_rows = rc.h - 1;
-
-  // Determine git workspace root dynamically once
-  char git_workspace[1024] = {0};
-  bool has_git_workspace = false;
-  if (E.filepath) {
-    char abs_path[1024];
-    if (realpath(E.filepath, abs_path)) {
-      char dir[1024];
-      strcpy(dir, abs_path);
-      while (1) {
-        char *parent = dirname(dir);
-        if (!parent) break;
-        char git_path[1024];
-        snprintf(git_path, sizeof(git_path), "%s/.git", parent);
-        if (access(git_path, F_OK) == 0) {
-          strncpy(git_workspace, parent, sizeof(git_workspace) - 1);
-          has_git_workspace = true;
-          break;
-        }
-        if (strcmp(parent, "/") == 0 || strcmp(parent, ".") == 0) {
-          break;
-        }
-        memmove(dir, parent, strlen(parent) + 1);
-      }
-    }
-  }
-
-  // Scroll logic
-  static int refs_scroll = 0;
-  if (E.refs_selected_idx < refs_scroll) {
-    refs_scroll = E.refs_selected_idx;
-  }
-  if (E.refs_selected_idx >= refs_scroll + visible_rows) {
-    refs_scroll = E.refs_selected_idx - visible_rows + 1;
-  }
-  if (refs_scroll < 0) refs_scroll = 0;
-  if (refs_scroll > total_refs - visible_rows) refs_scroll = total_refs - visible_rows;
-  if (refs_scroll < 0) refs_scroll = 0;
-
-  // Render header
-  char header_buf[256];
-  snprintf(header_buf, sizeof(header_buf), "── References (%d of %d)%s ──", E.refs_selected_idx + 1,
-           total_refs, focus_is("references") ? "  ↑↓ Enter · Esc" : "  F6 to focus");
-  int header_len = (int)strlen(header_buf);
-
-  // Buffer writing for fast UI update
-  char buf[8192];
-  int blen = 0;
-#define RPRINTF(...) blen += snprintf(buf + blen, sizeof(buf) - blen, __VA_ARGS__)
-
-  RPRINTF("\x1b[s"); // Save cursor position
-  RPRINTF("\x1b[%d;%dH", panel_row, rc.col);
-  RPRINTF("\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um\x1b[1m", t->accent.r, t->accent.g, t->accent.b, t->gutter_bg.r, t->gutter_bg.g, t->gutter_bg.b);
-  RPRINTF("%s", header_buf);
-  for (int x = header_len; x < width; x++) {
-    RPRINTF("─");
-  }
-  RPRINTF("\x1b[0m");
-
-  // Render references
-  for (int r = 0; r < visible_rows; r++) {
-    int ref_idx = refs_scroll + r;
-    int screen_row = panel_row + 1 + r;
-    RPRINTF("\x1b[%d;%dH", screen_row, rc.col);
-
-    if (ref_idx < total_refs) {
-      LSPReferenceLocation *loc = &E.lsp->references.locations[ref_idx];
-      bool is_selected = (ref_idx == E.refs_selected_idx);
-
-      const char *path = loc->uri;
-      if (strncmp(path, "file://", 7) == 0) {
-        path += 7;
-      }
-      const char *display_path = path;
-      bool matched = false;
-      if (has_git_workspace) {
-        int ws_len = (int)strlen(git_workspace);
-        if (strncmp(path, git_workspace, ws_len) == 0) {
-          display_path = path + ws_len;
-          if (display_path[0] == '/') display_path++;
-          matched = true;
-        }
-      }
-      if (!matched && E.filepath) {
-        int i = 0;
-        while (E.filepath[i] && path[i] && E.filepath[i] == path[i]) {
-          i++;
-        }
-        if (i > 0) {
-          int last_slash_idx = -1;
-          for (int j = i - 1; j >= 0; j--) {
-            if (E.filepath[j] == '/') {
-              last_slash_idx = j;
-              break;
-            }
-          }
-          if (last_slash_idx >= 0) {
-            display_path = path + last_slash_idx + 1;
-            matched = true;
-          }
-        }
-      }
-      if (!matched) {
-        const char *base = strrchr(path, '/');
-        if (base) display_path = base + 1;
-      }
-
-      char *line_text = get_file_line(path, loc->line);
-      char row_content[512];
-      if (line_text) {
-        char *trimmed = line_text;
-        while (*trimmed == ' ' || *trimmed == '\t') trimmed++;
-        size_t line_bytes = strlen(line_text);
-        size_t byte_col = utf8_byte_from_utf16_col(line_text, line_bytes,
-                                                    (size_t)(loc->col < 0 ? 0 : loc->col));
-        int display_col = (int)utf8_display_col(line_text, line_bytes, byte_col) + 1;
-        snprintf(row_content, sizeof(row_content), " %s:%d:%d │ %s", display_path, loc->line + 1, display_col, trimmed);
-        free(line_text);
-      } else {
-        snprintf(row_content, sizeof(row_content), " %s:%d:%d", display_path, loc->line + 1, loc->col + 1);
-      }
-
-      if (is_selected) {
-        RPRINTF("\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um\x1b[1m", t->bg.r, t->bg.g, t->bg.b, t->accent.r, t->accent.g, t->accent.b);
-      } else {
-        RPRINTF("\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um", t->fg.r, t->fg.g, t->fg.b, t->bg.r, t->bg.g, t->bg.b);
-      }
-
-      int print_len = (int)strlen(row_content);
-      if (print_len > width) print_len = width;
-      RPRINTF("%.*s", print_len, row_content);
-      for (int x = print_len; x < width; x++) {
-        RPRINTF(" ");
-      }
-      RPRINTF("\x1b[0m");
-    } else {
-      RPRINTF("\x1b[48;2;%u;%u;%um", t->bg.r, t->bg.g, t->bg.b);
-      for (int x = 0; x < width; x++) {
-        RPRINTF(" ");
-      }
-      RPRINTF("\x1b[0m");
-    }
-  }
-
-  RPRINTF("\x1b[u"); // Restore cursor position
-#undef RPRINTF
-
-  if (blen > 0) {
-    (void)write(STDOUT_FILENO, buf, blen);
-  }
-}
-
-/* ── Hover rendering ────────────────────────────────────────── */
-
-static void render_hover(void) {
-  if (!E.show_hover || E.hover_text[0] == '\0')
-    return;
-
-  char buf[8192];
-  int blen = 0;
-#define HPRINTF(...)                                                           \
-  blen += snprintf(buf + blen, sizeof(buf) - blen, __VA_ARGS__)
-
-  HPRINTF("\x1b[s"); /* Save cursor */
-
-  int popup_width = 60;
-  int text_len = (int)strlen(E.hover_text);
-
-  /* Count lines in hover text */
-  int line_count = 1;
-  for (int i = 0; i < text_len; i++)
-    if (E.hover_text[i] == '\n')
-      line_count++;
-  if (line_count > 15)
-    line_count = 15;
-
-  int popup_height = line_count + 2; /* borders */
-
-  /* Position: above cursor if possible */
-  int screen_row = 0, screen_col = 0;
-  if (!render_pos_to_screen(&E.render, E.buf, E.cy, E.cx, &screen_row, &screen_col))
-    return;
-  int top = E.render.viewport_row + 1;
-  int bottom = E.render.viewport_row + E.render.height;
-  int popup_row = screen_row - popup_height;
-  if (popup_row < top)
-    popup_row = screen_row + 1;
-  if (popup_row + popup_height > bottom)
-    popup_row = top;
-  int right = E.render.viewport_col + E.render.width;
-  if (screen_col + popup_width > right)
-    screen_col = right - popup_width - 1;
-  if (screen_col < E.render.viewport_col + 1)
-    screen_col = E.render.viewport_col + 1;
-
-  ThemeColor bg, fg, border;
-  if (E.render.theme) {
-    bg = E.render.theme->statusbar_bg;
-    fg = E.render.theme->fg;
-    border = E.render.theme->accent;
-  } else {
-    bg = (ThemeColor){40, 40, 40};
-    fg = (ThemeColor){200, 200, 200};
-    border = (ThemeColor){100, 150, 255};
-  }
-
-  /* Top border */
-  HPRINTF("\x1b[%d;%dH\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um", popup_row,
-          screen_col, border.r, border.g, border.b, bg.r, bg.g, bg.b);
-  HPRINTF("╭");
-  for (int i = 0; i < popup_width - 2; i++)
-    HPRINTF("─");
-  HPRINTF("╮");
-
-  /* Content lines */
-  int src_pos = 0;
-  for (int y = 0; y < line_count && y < 15; y++) {
-    HPRINTF("\x1b[%d;%dH\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um│ ",
-            popup_row + 1 + y, screen_col, border.r, border.g, border.b, bg.r,
-            bg.g, bg.b);
-
-    HPRINTF("\x1b[38;2;%u;%u;%um", fg.r, fg.g, fg.b);
-
-    int chars_written = 0;
-    int content_width = popup_width - 4;
-    while (src_pos < text_len && E.hover_text[src_pos] != '\n' &&
-           chars_written < content_width) {
-      if (E.hover_text[src_pos] >= 32)
-        HPRINTF("%c", E.hover_text[src_pos]);
-      else
-        HPRINTF(" ");
-      chars_written++;
-      src_pos++;
-    }
-    if (src_pos < text_len && E.hover_text[src_pos] == '\n')
-      src_pos++;
-
-    for (int j = chars_written; j < content_width; j++)
-      HPRINTF(" ");
-
-    HPRINTF("\x1b[38;2;%u;%u;%um │", border.r, border.g, border.b);
-  }
-
-  /* Bottom border */
-  HPRINTF("\x1b[%d;%dH\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um",
-          popup_row + 1 + line_count, screen_col, border.r, border.g, border.b,
-          bg.r, bg.g, bg.b);
-  HPRINTF("╰");
-  for (int i = 0; i < popup_width - 2; i++)
-    HPRINTF("─");
-  HPRINTF("╯");
-
-  HPRINTF("\x1b[0m\x1b[u"); /* Reset + restore cursor */
-#undef HPRINTF
-
-  (void)write(STDOUT_FILENO, buf, blen);
-}
-
-/* ── LSP helpers ────────────────────────────────────────────── */
-
-/* ══════════════════════════════════════════════════════════════
-   LSP features: rename, formatting, code actions, signature help,
-   document symbols, diagnostics navigation and the Problems panel
-   ══════════════════════════════════════════════════════════════ */
-
-static bool lsp_usable(const char *feature, bool supported) {
-  if (!E.lsp || !E.lsp->running) {
-    render_set_status(&E.render, "%s needs a language server for this file", feature);
-    return false;
-  }
-  if (!E.lsp->initialized) {
-    render_set_status(&E.render, "%s: %s is still starting", feature, E.lsp->server_name);
-    return false;
-  }
-  if (!supported) {
-    render_set_status(&E.render, "%s does not support %s", E.lsp->server_name, feature);
-    return false;
-  }
-  return true;
-}
-
-static int buffer_index_of(const Buffer *b) {
-  for (int i = 0; i < E.buffer_count; i++)
-    if ((i == E.active_buf ? E.buf : E.buffers[i].buf) == b) return i;
-  return -1;
-}
-
-static int buffer_index_for_real_path(const char *path) {
-  char want[PATH_MAX], have[PATH_MAX];
-  if (!realpath(path, want)) snprintf(want, sizeof(want), "%s", path);
-  for (int i = 0; i < E.buffer_count; i++) {
-    const char *fp = i == E.active_buf && E.filepath ? E.filepath : E.buffers[i].filepath;
-    if (!fp || !fp[0]) continue;
-    if (!realpath(fp, have)) snprintf(have, sizeof(have), "%s", fp);
-    if (strcmp(want, have) == 0) return i;
-  }
-  return -1;
-}
-
-/* Current text of a document: the open buffer, else the file on disk. */
-static char *document_text(const char *path, size_t *len) {
-  int bi = buffer_index_for_real_path(path);
-  if (bi >= 0) {
-    char *t = buffer_get_text(bi == E.active_buf ? E.buf : E.buffers[bi].buf);
-    *len = t ? strlen(t) : 0;
-    return t;
-  }
-  bool crlf = false;
-  return read_text_normalized(path, len, &crlf);
-}
-
-#define WE_MAX_FILES 32
-
-/* Apply a workspace edit as one undo step per file. All edits are computed
-   first; if any file cannot be edited, nothing changes. Files that are not
-   open are opened in tabs and left modified for review. */
-static bool apply_workspace_edit(const LSPWorkspaceEdit *we, char *msg, size_t msg_cap) {
-  const char *uris[WE_MAX_FILES];
-  int nf = lsp_workspace_edit_files(we, uris, WE_MAX_FILES);
-  if (nf == 0) {
-    snprintf(msg, msg_cap, "nothing to change");
-    return false;
-  }
-  for (int i = 0; i < we->count; i++) {
-    bool listed = false;
-    for (int k = 0; k < nf; k++) if (strcmp(uris[k], we->edits[i].uri) == 0) listed = true;
-    if (!listed) {
-      snprintf(msg, msg_cap, "edit touches more than %d files", WE_MAX_FILES);
-      return false;
-    }
-  }
-  char paths[WE_MAX_FILES][PATH_MAX];
-  char *results[WE_MAX_FILES] = {0};
-  size_t result_len[WE_MAX_FILES] = {0};
-  int need_tabs = 0;
-  bool ok = true;
-  for (int f = 0; f < nf && ok; f++) {
-    if (!lsp_uri_to_path(uris[f], paths[f], sizeof(paths[f]))) {
-      snprintf(msg, msg_cap, "cannot edit %s", uris[f]);
-      ok = false;
-      break;
-    }
-    if (buffer_index_for_real_path(paths[f]) < 0) need_tabs++;
-    size_t len = 0;
-    char *text = document_text(paths[f], &len);
-    if (!text) {
-      snprintf(msg, msg_cap, "cannot read %s", path_basename(paths[f]));
-      ok = false;
-      break;
-    }
-    char err[160];
-    results[f] = lspedit_apply(text, len, we, uris[f], &result_len[f], err, sizeof(err));
-    free(text);
-    if (!results[f]) {
-      snprintf(msg, msg_cap, "%s: %s", path_basename(paths[f]), err);
-      ok = false;
-    }
-  }
-  if (ok && E.buffer_count + need_tabs > MAX_BUFFERS) {
-    snprintf(msg, msg_cap, "needs %d more tabs; close some first", need_tabs);
-    ok = false;
-  }
-  int changed_files = 0;
-  if (ok) {
-    Buffer *home = E.buf;
-    int home_cx = E.cx, home_cy = E.cy;
-    for (int f = 0; f < nf; f++) {
-      int bi = buffer_index_for_real_path(paths[f]);
-      if (bi < 0) {
-        open_file_at_path(paths[f]);
-        bi = buffer_index_for_real_path(paths[f]);
-      }
-      if (bi < 0) {
-        snprintf(msg, msg_cap, "could not open %s", path_basename(paths[f]));
-        ok = false;
-        break;
-      }
-      if (bi != E.active_buf) switch_buffer(bi);
-      int cx = E.cx, cy = E.cy;
-      if (!replace_active_text(results[f], result_len[f])) {
-        snprintf(msg, msg_cap, "%s could not be changed", path_basename(paths[f]));
-        ok = false;
-        break;
-      }
-      E.cx = cx;
-      E.cy = cy;
-      size_t lc = buffer_line_count(E.buf);
-      if (lc && (size_t)E.cy >= lc) E.cy = (int)lc - 1;
-      clamp_cx(&E.cx, E.cy);
-      changed_files++;
-    }
-    int hi = buffer_index_of(home);
-    if (hi >= 0 && hi != E.active_buf) switch_buffer(hi);
-    if (E.buf == home) {
-      E.cx = home_cx;
-      E.cy = home_cy;
-      size_t lc = buffer_line_count(E.buf);
-      if (lc && (size_t)E.cy >= lc) E.cy = (int)lc - 1;
-      clamp_cx(&E.cx, E.cy);
-    }
-    if (g_plugin_ctx) g_plugin_ctx->buf = E.buf;
-    if (ok)
-      snprintf(msg, msg_cap, "%d change%s in %d file%s%s", we->count, we->count == 1 ? "" : "s",
-               changed_files, changed_files == 1 ? "" : "s",
-               we->unsupported ? " (file create/rename/delete steps skipped)" : "");
-  }
-  for (int f = 0; f < nf; f++) free(results[f]);
-  E.render.full_redraw = true;
-  return ok;
-}
-
-/* ── Rename ──────────────────────────────────────────────── */
-
-static struct {
-  bool pending;              /* waiting for the server */
-  bool previewing;           /* confirm prompt is open */
-  LSPClient *client;
-  uint64_t revision, identity;
-  char old_name[128], new_name[128];
-  LSPWorkspaceEdit edit;
-} g_rename;
-
-static void rename_finish(void) {
-  lsp_workspace_edit_free(&g_rename.edit);
-  g_rename.pending = g_rename.previewing = false;
-  if (E.results.visible && strncmp(E.results.title, "Rename", 6) == 0) results_close();
-}
-
-static void cmd_rename_symbol(void *ctx) {
-  (void)ctx;
-  if (!lsp_usable("Rename", E.lsp && E.lsp->caps.rename)) return;
-  char word[128];
-  get_word_at_cursor(word, sizeof(word));
-  if (!word[0]) {
-    render_set_status(&E.render, "Put the cursor on a symbol to rename it");
-    return;
-  }
-  snprintf(g_rename.old_name, sizeof(g_rename.old_name), "%s", word);
-  char label[200];
-  snprintf(label, sizeof(label), "Rename %s to:", word);
-  prompt_open_text(&E.prompt, PK_RENAME, E.active_buf, label, word);
-}
-
-static void rename_submit(const char *name) {
-  if (!name[0] || strcmp(name, g_rename.old_name) == 0) return;
-  if (!lsp_usable("Rename", E.lsp && E.lsp->caps.rename)) return;
-  lsp_flush_active_buffer();
-  snprintf(g_rename.new_name, sizeof(g_rename.new_name), "%s", name);
-  g_rename.pending = true;
-  g_rename.client = E.lsp;
-  g_rename.revision = E.buf->revision;
-  g_rename.identity = E.buf->identity;
-  E.lsp->error_ready = false;
-  lsp_request_rename(E.lsp, E.file_uri, E.cy, cursor_lsp_utf16_col(), name);
-  render_set_status(&E.render, "Renaming %s \xe2\x86\x92 %s\xe2\x80\xa6", g_rename.old_name, name);
-}
-
-/* Show every change in the results panel and ask before applying. */
-static void rename_preview(void) {
-  LocList *ll = &E.results;
-  loclist_clear(ll);
-  project_root(ll->root, sizeof(ll->root));
-  size_t root_len = strlen(ll->root);
-  const char *uris[WE_MAX_FILES];
-  int nf = lsp_workspace_edit_files(&g_rename.edit, uris, WE_MAX_FILES);
-  for (int f = 0; f < nf; f++) {
-    char path[PATH_MAX];
-    if (!lsp_uri_to_path(uris[f], path, sizeof(path))) continue;
-    size_t len = 0;
-    char *text = document_text(path, &len);
-    for (int i = 0; i < g_rename.edit.count; i++) {
-      const LSPTextEdit *e = &g_rename.edit.edits[i];
-      if (strcmp(e->uri, uris[f]) != 0) continue;
-      char line_text[256] = "";
-      int col = 1;
-      if (text) {
-        size_t at = lspedit_offset(text, len, e->start_line, 0);
-        size_t pos = lspedit_offset(text, len, e->start_line, e->start_col);
-        const char *nl = memchr(text + at, '\n', len - at);
-        size_t ll_len = nl ? (size_t)(nl - (text + at)) : len - at;
-        if (ll_len >= sizeof(line_text)) ll_len = sizeof(line_text) - 1;
-        memcpy(line_text, text + at, ll_len);
-        line_text[ll_len] = '\0';
-        col = (int)(pos - at) + 1;
-      }
-      const char *trimmed = line_text;
-      while (*trimmed == ' ' || *trimmed == '\t') trimmed++;
-      const char *shown = path;
-      if (root_len > 1 && strncmp(path, ll->root, root_len) == 0 && path[root_len] == '/')
-        shown = path + root_len + 1;
-      loclist_add(ll, shown, e->start_line + 1, col, trimmed);
-    }
-    free(text);
-  }
-  snprintf(ll->title, sizeof(ll->title), "Rename %s \xe2\x86\x92 %s \xc2\xb7 %d change%s in %d file%s",
-           g_rename.old_name, g_rename.new_name, g_rename.edit.count,
-           g_rename.edit.count == 1 ? "" : "s", nf, nf == 1 ? "" : "s");
-  ll->selected = ll->scroll = 0;
-  ll->visible = true;
-  g_rename.previewing = true;
-  char msg[300];
-  snprintf(msg, sizeof(msg), "Rename %s \xe2\x86\x92 %s: %d change%s in %d file%s%s",
-           g_rename.old_name, g_rename.new_name, g_rename.edit.count,
-           g_rename.edit.count == 1 ? "" : "s", nf, nf == 1 ? "" : "s",
-           g_rename.edit.unsupported ? " (some file operations will be skipped)" : "");
-  prompt_open_choice(&E.prompt, PK_RENAME_CONFIRM, E.active_buf, msg, "a:Apply|c:Cancel");
-}
-
-static void rename_confirm(PromptResult res) {
-  if (res == PROMPT_RESULT_CHOICE && E.prompt.choice == 'a') {
-    char msg[200];
-    bool ok = apply_workspace_edit(&g_rename.edit, msg, sizeof(msg));
-    render_set_status(&E.render, ok ? "Renamed: %s" : "Rename not applied: %s", msg);
-  } else {
-    render_set_status(&E.render, "Rename cancelled");
-  }
-  rename_finish();
-}
-
-/* ── Formatting through the language server ─────────────── */
-
-static struct {
-  bool pending;
-  LSPClient *client;
-  uint64_t revision, identity;
-} g_format;
-
-static bool lsp_try_format(void) {
-  if (!E.lsp || !E.lsp->running || !E.lsp->initialized || !E.lsp->caps.formatting)
-    return false;
-  lsp_flush_active_buffer();
-  g_format.pending = true;
-  g_format.client = E.lsp;
-  g_format.revision = E.buf->revision;
-  g_format.identity = E.buf->identity;
-  E.lsp->error_ready = false;
-  lsp_request_formatting(E.lsp, E.file_uri, indent_width(), indent_with_spaces());
-  render_set_status(&E.render, "Formatting with %s\xe2\x80\xa6", E.lsp->server_name);
-  return true;
-}
-
-/* ── Code actions ────────────────────────────────────────── */
-
-static struct {
-  bool pending;
-  LSPClient *client;
-} g_actions;
-
-static void code_action_chosen(int index, void *ctx) {
-  (void)ctx;
-  LSPClient *c = g_actions.client;
-  if (!c || c != E.lsp || index < 0 || index >= c->action_count) return;
-  LSPCodeAction *a = &c->actions[index];
-  bool did = false;
-  if (a->edit.count > 0) {
-    char msg[200];
-    if (!apply_workspace_edit(&a->edit, msg, sizeof(msg))) {
-      render_set_status(&E.render, "%s: %s", a->title, msg);
-      return;
-    }
-    did = true;
-  }
-  if (a->command_json) {
-    lsp_flush_active_buffer();
-    lsp_execute_command(c, a->command_json);
-    did = true;
-  }
-  render_set_status(&E.render, did ? "%s" : "%s (nothing to do)", a->title);
-}
-
-static void cmd_code_actions(void *ctx) {
-  (void)ctx;
-  if (!lsp_usable("Code actions", E.lsp && E.lsp->caps.code_actions)) return;
-  lsp_flush_active_buffer();
-  int sl = E.cy, sc = 0, el = E.cy, ec = 0;
-  if (E.selection_active) {
-    sl = E.anchor_cy < E.cy ? E.anchor_cy : E.cy;
-    el = E.anchor_cy < E.cy ? E.cy : E.anchor_cy;
-  }
-  char *line = buffer_get_line(E.buf, el);
-  if (line) {
-    ec = (int)utf8_utf16_col(line, strlen(line), strlen(line));
-    free(line);
-  }
-  (void)sc;
-  g_actions.pending = true;
-  g_actions.client = E.lsp;
-  lsp_request_code_actions(E.lsp, E.file_uri, sl, 0, el, ec);
-  palette_open_pick(&E.palette, "Code Actions", "Asking the language server\xe2\x80\xa6",
-                    code_action_chosen, NULL);
-}
-
-/* ── Document symbols (palette '@') ──────────────────────── */
-
-static struct {
-  bool pending;
-  LSPClient *client;
-  Buffer *buf;
-} g_symbols;
-
-static const char *symbol_kind_name(int kind) {
-  static const char *names[] = {
-    "", "file", "module", "namespace", "package", "class", "method", "property",
-    "field", "constructor", "enum", "interface", "function", "variable", "constant",
-    "string", "number", "boolean", "array", "object", "key", "null", "enum member",
-    "struct", "event", "operator", "type parameter"
-  };
-  return kind > 0 && kind < (int)(sizeof(names) / sizeof(names[0])) ? names[kind] : "symbol";
-}
-
-static void symbol_chosen(int index, void *ctx) {
-  (void)ctx;
-  LSPClient *c = g_symbols.client;
-  if (!c || c != E.lsp || E.buf != g_symbols.buf || index < 0 || index >= c->symbol_count)
-    return;
-  const LSPSymbol *sym = &c->symbols[index];
-  size_t lc = buffer_line_count(E.buf);
-  int y = sym->line;
-  if (lc && (size_t)y >= lc) y = (int)lc - 1;
-  E.cy = y < 0 ? 0 : y;
-  E.cx = line_byte_col_from_lsp_utf16(E.buf, E.cy, sym->col);
-  clamp_cx(&E.cx, E.cy);
-  E.selection_active = false;
-  E.render.full_redraw = true;
-}
-
-static void palette_symbols_requested(void) {
-  E.palette.wants_symbols = false;
-  E.palette.pick_fn = symbol_chosen;
-  if (!E.lsp || !E.lsp->running || !E.lsp->initialized || !E.lsp->caps.document_symbols) {
-    snprintf(E.palette.pick_empty, sizeof(E.palette.pick_empty), "%s",
-             !E.lsp ? "No language server for this file"
-                    : !E.lsp->initialized ? "The language server is still starting"
-                                          : "The language server has no outline");
-    palette_pick_done(&E.palette);
-    return;
-  }
-  lsp_flush_active_buffer();
-  g_symbols.pending = true;
-  g_symbols.client = E.lsp;
-  g_symbols.buf = E.buf;
-  lsp_request_document_symbols(E.lsp, E.file_uri);
-}
-
-static void cmd_goto_symbol(void *ctx) {
-  (void)ctx;
-  palette_open_pick(&E.palette, "Symbols", "Waiting for the language server\xe2\x80\xa6", NULL, NULL);
-  E.palette.wants_symbols = true;
-}
-
-/* ── Signature help ──────────────────────────────────────── */
-
-static void signature_hide(void) {
-  if (E.sig_visible) E.render.full_redraw = true;
-  E.sig_visible = false;
-}
-
-static void signature_request(void) {
-  if (!E.lsp || !E.lsp->running || !E.lsp->initialized || !E.lsp->caps.signature_help) return;
-  lsp_flush_active_buffer();
-  E.sig_line = E.cy;
-  lsp_request_signature_help(E.lsp, E.file_uri, E.cy, cursor_lsp_utf16_col());
-}
-
-static void cmd_signature_help(void *ctx) {
-  (void)ctx;
-  if (!lsp_usable("Signature help", E.lsp && E.lsp->caps.signature_help)) return;
-  signature_request();
-}
-
-/* After a key was typed into the buffer: ask on trigger characters, close
-   when the call is closed. */
-static void signature_after_typing(int key) {
-  if (key == ')' || key == KEY_ESC) {
-    signature_hide();
-    return;
-  }
-  if (!E.lsp || !E.lsp->caps.signature_help || key <= 0 || key > 126) return;
-  if (strchr(E.lsp->caps.signature_triggers, key) || (E.sig_visible && key == ' '))
-    signature_request();
-}
-
-static void render_signature_popup(void) {
-  if (!E.sig_visible || !E.sig.valid) return;
-  if (E.cy != E.sig_line) { E.sig_visible = false; return; }
-  int crow = 0, ccol = 0;
-  if (!render_pos_to_screen(&E.render, E.buf, E.cy, E.cx, &crow, &ccol)) return;
-  ForgeTheme *t = &E.theme;
-  int left = E.render.viewport_col + 1;
-  int right = E.render.viewport_col + E.render.width;
-  int width = (int)utf8_display_width(E.sig.label, strlen(E.sig.label)) + 2;
-  char count[24] = "";
-  if (E.sig.signature_count > 1)
-    snprintf(count, sizeof(count), " %d/%d", E.sig.active_signature + 1, E.sig.signature_count);
-  width += (int)strlen(count);
-  if (width > right - left + 1) width = right - left + 1;
-  if (width < 8) return;
-  int col = ccol - 2;
-  if (col + width - 1 > right) col = right - width + 1;
-  if (col < left) col = left;
-  bool has_doc = E.sig.doc[0] != '\0';
-  int rows = has_doc ? 2 : 1;
-  int row = crow - rows;
-  if (row < E.render.viewport_row + 1) row = crow + 1;
-  char buf[4096];
-  int bl = 0;
-#define SP(...) do { int _n = snprintf(buf + bl, sizeof(buf) - (size_t)bl, __VA_ARGS__); \
-                     if (_n > 0 && bl + _n < (int)sizeof(buf)) bl += _n; } while (0)
-  SP("\x1b[%d;%dH\x1b[0m\x1b[48;2;%u;%u;%um\x1b[38;2;%u;%u;%um ", row, col, t->gutter_bg.r,
-     t->gutter_bg.g, t->gutter_bg.b, t->fg.r, t->fg.g, t->fg.b);
-  const char *lab = E.sig.label;
-  size_t llen = strlen(lab);
-  int room = width - 2 - (int)strlen(count);
-  size_t cut = utf8_byte_col(lab, llen, (size_t)(room > 0 ? room : 0));
-  for (size_t i = 0; i < cut;) {
-    bool in_param = E.sig.param_start >= 0 && (int)i >= E.sig.param_start &&
-                    (int)i < E.sig.param_end;
-    size_t next = i + 1;
-    while (next < cut && ((lab[next] & 0xC0) == 0x80)) next++;
-    if (in_param && (int)i == E.sig.param_start)
-      SP("\x1b[1;4m\x1b[38;2;%u;%u;%um", t->accent.r, t->accent.g, t->accent.b);
-    SP("%.*s", (int)(next - i), lab + i);
-    if (in_param && (int)next >= E.sig.param_end)
-      SP("\x1b[22;24m\x1b[38;2;%u;%u;%um", t->fg.r, t->fg.g, t->fg.b);
-    i = next;
-  }
-  SP("\x1b[22;24m\x1b[38;2;%u;%u;%um", t->comment.r, t->comment.g, t->comment.b);
-  int used = (int)utf8_display_width(lab, cut) + 1;
-  SP("%s", count);
-  used += (int)strlen(count);
-  for (; used < width; used++) SP(" ");
-  if (has_doc) {
-    SP("\x1b[%d;%dH\x1b[48;2;%u;%u;%um\x1b[38;2;%u;%u;%um ", row + 1, col, t->gutter_bg.r,
-       t->gutter_bg.g, t->gutter_bg.b, t->comment.r, t->comment.g, t->comment.b);
-    char doc[512];
-    snprintf(doc, sizeof(doc), "%s", E.sig.doc);
-    char *nl = strchr(doc, '\n');
-    if (nl) *nl = '\0';
-    size_t dcut = utf8_byte_col(doc, strlen(doc), (size_t)(width - 2));
-    SP("%.*s", (int)dcut, doc);
-    int dused = (int)utf8_display_width(doc, dcut) + 1;
-    for (; dused < width; dused++) SP(" ");
-  }
-  SP("\x1b[0m");
-#undef SP
-  (void)write(STDOUT_FILENO, buf, (size_t)bl);
-}
-
-/* ── Diagnostics: gutter, F8/F7, Problems panel ─────────── */
-
-static void lsp_update_diagnostics(void) {
-  /* Show the active document's diagnostics; recompute only when the
-     server published something or the document changed. */
-  static unsigned last_gen;
-  static LSPClient *last_client;
-  static Buffer *last_buf;
-  if (E.lsp == last_client && E.buf == last_buf &&
-      (!E.lsp || E.lsp->diag_generation == last_gen))
-    return;
-  last_client = E.lsp;
-  last_buf = E.buf;
-  last_gen = E.lsp ? E.lsp->diag_generation : 0;
-  if (E.lsp) E.lsp->diagnostics_ready = false;
-  render_clear_diagnostics(&E.render);
-  int n = 0;
-  const LSPDiagnostic *d = lsp_diagnostics_for(E.lsp, E.file_uri, &n);
-  for (int i = 0; i < n; i++) {
-    int severity = d[i].severity == LSP_DIAG_ERROR     ? DIAG_ERROR
-                   : d[i].severity == LSP_DIAG_WARNING ? DIAG_WARNING
-                   : d[i].severity == LSP_DIAG_INFO    ? DIAG_INFO
-                                                       : DIAG_HINT;
-    render_add_diagnostic(&E.render, d[i].start_line, severity, d[i].message);
-  }
-  E.render.full_redraw = true;
-}
-
-static const char *severity_word(int s) {
-  return s == LSP_DIAG_ERROR ? "error" : s == LSP_DIAG_WARNING ? "warning"
-       : s == LSP_DIAG_INFO ? "info" : "hint";
-}
-
-static void goto_diagnostic(int dir) {
-  int n = 0;
-  const LSPDiagnostic *d = lsp_diagnostics_for(E.lsp, E.file_uri, &n);
-  if (n == 0) {
-    render_set_status(&E.render, E.lsp ? "No problems in this file" : "No language server for this file");
-    return;
-  }
-  int cur_u16 = cursor_lsp_utf16_col();
-  int best = -1;
-  for (int i = 0; i < n; i++) {
-    int l = d[i].start_line, c = d[i].start_col;
-    bool after = l > E.cy || (l == E.cy && c > cur_u16);
-    bool before = l < E.cy || (l == E.cy && c < cur_u16);
-    if (dir > 0 ? !after : !before) continue;
-    if (best < 0) { best = i; continue; }
-    int bl = d[best].start_line, bc = d[best].start_col;
-    bool closer = dir > 0 ? (l < bl || (l == bl && c < bc)) : (l > bl || (l == bl && c > bc));
-    if (closer) best = i;
-  }
-  if (best < 0) { /* wrap around */
-    best = 0;
-    for (int i = 1; i < n; i++) {
-      int l = d[i].start_line, c = d[i].start_col, bl = d[best].start_line, bc = d[best].start_col;
-      bool pick = dir > 0 ? (l < bl || (l == bl && c < bc)) : (l > bl || (l == bl && c > bc));
-      if (pick) best = i;
-    }
-  }
-  size_t lc = buffer_line_count(E.buf);
-  int y = d[best].start_line;
-  if (lc && (size_t)y >= lc) y = (int)lc - 1;
-  E.cy = y;
-  E.cx = line_byte_col_from_lsp_utf16(E.buf, E.cy, d[best].start_col);
-  clamp_cx(&E.cx, E.cy);
-  E.selection_active = false;
-  int pos = 1;
-  for (int i = 0; i < n; i++)
-    if (d[i].start_line < d[best].start_line ||
-        (d[i].start_line == d[best].start_line && d[i].start_col < d[best].start_col))
-      pos++;
-  render_set_status(&E.render, "%d/%d %s: %s", pos, n, severity_word(d[best].severity),
-                    d[best].message);
-  E.render.full_redraw = true;
-}
-
-static void cmd_next_problem(void *ctx) { (void)ctx; goto_diagnostic(1); }
-static void cmd_prev_problem(void *ctx) { (void)ctx; goto_diagnostic(-1); }
-
-/* Rebuild the Problems list from every document the server reported on. */
-static void problems_refresh(bool force) {
-  static unsigned last_gen;
-  static LSPClient *last_client;
-  if (!E.problems.visible) return;
-  if (!force && E.lsp == last_client && (!E.lsp || E.lsp->diag_generation == last_gen)) return;
-  last_client = E.lsp;
-  last_gen = E.lsp ? E.lsp->diag_generation : 0;
-  LocList *ll = &E.problems;
-  int keep = ll->selected;
-  loclist_clear(ll);
-  project_root(ll->root, sizeof(ll->root));
-  size_t root_len = strlen(ll->root);
-  int errors = 0, warnings = 0, other = 0;
-  for (int pass = 1; E.lsp && pass <= 4; pass++) { /* errors first */
-    for (int f = 0; f < E.lsp->diag_set_count; f++) {
-      const LSPDiagSet *ds = &E.lsp->diag_sets[f];
-      char path[PATH_MAX];
-      if (!lsp_uri_to_path(ds->uri, path, sizeof(path))) continue;
-      for (int i = 0; i < ds->count; i++) {
-        const LSPDiagnostic *d = &ds->items[i];
-        int sev = d->severity >= 1 && d->severity <= 4 ? d->severity : 1;
-        if (sev != pass) continue;
-        if (sev == LSP_DIAG_ERROR) errors++;
-        else if (sev == LSP_DIAG_WARNING) warnings++;
-        else other++;
-        char text[LSP_MAX_DETAIL + 16];
-        snprintf(text, sizeof(text), "%s %s", sev == LSP_DIAG_ERROR ? "\xe2\x9c\x96"
-                                              : sev == LSP_DIAG_WARNING ? "\xe2\x96\xb2" : "\xe2\x80\xa2",
-                 d->message);
-        /* col holds the UTF-16 column + 1; converted when opened */
-        const char *shown = path;
-        if (root_len > 1 && strncmp(path, ll->root, root_len) == 0 && path[root_len] == '/')
-          shown = path + root_len + 1;
-        loclist_add(ll, shown, d->start_line + 1, d->start_col + 1, text);
-      }
-    }
-  }
-  if (!E.lsp)
-    snprintf(ll->title, sizeof(ll->title), "Problems \xc2\xb7 no language server for this file");
-  else
-    snprintf(ll->title, sizeof(ll->title), "Problems \xc2\xb7 %d error%s, %d warning%s%s", errors,
-             errors == 1 ? "" : "s", warnings, warnings == 1 ? "" : "s",
-             other ? ", and notes" : "");
-  ll->selected = keep < ll->count ? keep : 0;
-}
-
-static void problems_open_selected(void) {
-  LocList *ll = &E.problems;
-  if (ll->selected < 0 || ll->selected >= ll->count) return;
-  LocItem *it = &ll->items[ll->selected];
-  if (!goto_location(ll->root[0] ? ll->root : "/", it->path, it->line, 1)) return;
-  E.cx = line_byte_col_from_lsp_utf16(E.buf, E.cy, it->col - 1);
-  clamp_cx(&E.cx, E.cy);
-  render_set_status(&E.render, "%s", it->text);
-}
-
-static void cmd_toggle_problems(void *ctx) {
-  (void)ctx;
-  if (E.problems.visible && focus_is("diagnostics")) {
-    E.problems.visible = false;
-    focus_editor();
-  } else {
-    E.problems.visible = true;
-    problems_refresh(true);
-    focus_panel("diagnostics");
-  }
-  E.render.full_redraw = true;
-}
-
-static bool handle_problems_key(int key) {
-  if (!focus_is("diagnostics")) return false;
-  switch (loclist_handle_key(&E.problems, key)) {
-  case LL_OPEN:
-    problems_open_selected();
-    focus_editor();
-    break;
-  case LL_CLOSE:
-    E.problems.visible = false;
-    focus_editor();
-    break;
-  case LL_UNFOCUS:
-    focus_editor();
-    break;
-  case LL_PASS:
-    return false;
-  case LL_NONE:
-    break;
-  }
-  E.render.full_redraw = true;
-  return true;
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -7149,7 +4907,7 @@ static struct {
   bool dirty;
 } g_gutter;
 
-static void gutter_invalidate(void) { g_gutter.dirty = true; }
+void gutter_invalidate(void) { g_gutter.dirty = true; }
 
 static void strip_cr(char *text, size_t *len) {
   size_t o = 0;
@@ -7467,8 +5225,8 @@ static void cmd_git_compare_head(void *ctx) {
   free(head);
   if (!E.split_view) toggle_split_view();
   if (E.split_view) {
-    E.pane_buffer[1 - E.active_pane] = idx;
-    E.pane_scroll_row[1 - E.active_pane] = E.render.scroll_row;
+    E.pane_buffer[other_pane()] = idx;
+    E.pane_scroll_row[other_pane()] = E.render.scroll_row;
     restore_pane_scrolls();
     render_set_status(&E.render, "Other pane: %s · gutter marks your changes · Ctrl+W switches pane", title);
   }
@@ -7504,137 +5262,6 @@ static void cmd_git_menu(void *ctx) {
   palette_pick_done(&E.palette);
 }
 
-/* ── Results from the server, checked every loop ─────────── */
-
-static void lsp_process_feature_results(void) {
-  LSPClient *c = E.lsp;
-  /* Server-initiated edits can come from any running server. */
-  for (int si = 0; si < E.lsp_session_count; si++) {
-    LSPClient *sc = E.lsp_sessions[si].client;
-    if (!sc || !sc->apply_edit_ready) continue;
-    char msg[200];
-    bool ok = apply_workspace_edit(&sc->apply_edit, msg, sizeof(msg));
-    render_set_status(&E.render, "%s%s%s", sc->apply_edit_label[0] ? sc->apply_edit_label : "Edit",
-                      ok ? ": " : " failed: ", msg);
-    lsp_reply_apply_edit(sc, ok, ok ? NULL : msg);
-  }
-  if (g_rename.pending && g_rename.client && g_rename.client->error_ready) {
-    g_rename.client->error_ready = false;
-    render_set_status(&E.render, "Rename failed: %s", g_rename.client->last_error);
-    rename_finish();
-  }
-  if (g_rename.pending && g_rename.client && g_rename.client->rename_ready) {
-    LSPClient *rc = g_rename.client;
-    rc->rename_ready = false;
-    g_rename.pending = false;
-    g_rename.edit = rc->rename_edit;              /* take ownership */
-    memset(&rc->rename_edit, 0, sizeof(rc->rename_edit));
-    int bi = buffer_index_of(E.buf);
-    if (E.buf->identity != g_rename.identity || E.buf->revision != g_rename.revision || bi < 0) {
-      render_set_status(&E.render, "The file changed while renaming; run Rename again");
-      rename_finish();
-    } else if (g_rename.edit.count == 0) {
-      render_set_status(&E.render, "Nothing to rename here");
-      rename_finish();
-    } else if (E.prompt.active) {
-      render_set_status(&E.render, "Rename result arrived while a prompt was open; run it again");
-      rename_finish();
-    } else {
-      rename_preview();
-    }
-  }
-  if (g_format.pending && g_format.client && g_format.client->error_ready) {
-    g_format.client->error_ready = false;
-    g_format.pending = false;
-    render_set_status(&E.render, "Format failed: %s", g_format.client->last_error);
-  }
-  if (g_format.pending && g_format.client && g_format.client->format_ready) {
-    LSPClient *fc = g_format.client;
-    fc->format_ready = false;
-    g_format.pending = false;
-    if (fc != E.lsp || E.buf->identity != g_format.identity || E.buf->revision != g_format.revision) {
-      render_set_status(&E.render, "The file changed while formatting; format again");
-    } else if (fc->format_edit.count == 0) {
-      render_set_status(&E.render, "Already formatted");
-    } else {
-      char *text = buffer_get_text(E.buf);
-      size_t out_len = 0;
-      char err[160];
-      char *out = text ? lspedit_apply(text, strlen(text), &fc->format_edit, fc->format_uri,
-                                       &out_len, err, sizeof(err))
-                       : NULL;
-      if (!out) {
-        render_set_status(&E.render, "Format failed: %s", text ? err : "out of memory");
-      } else {
-        int cx = E.cx, cy = E.cy;
-        if (replace_active_text(out, out_len)) {
-          E.cy = cy;
-          E.cx = cx;
-          size_t lc = buffer_line_count(E.buf);
-          if (lc && (size_t)E.cy >= lc) E.cy = (int)lc - 1;
-          clamp_cx(&E.cx, E.cy);
-          render_set_status(&E.render, "Formatted with %s (Ctrl+Z undoes)", fc->server_name);
-        }
-      }
-      free(out);
-      free(text);
-    }
-    lsp_workspace_edit_free(&fc->format_edit);
-  }
-  if (!c) return;
-  if (g_actions.pending && g_actions.client == c && (c->actions_ready || c->error_ready)) {
-    g_actions.pending = false;
-    bool failed = !c->actions_ready;
-    c->actions_ready = false;
-    if (E.palette.visible && E.palette.mode == PALETTE_PICK && E.palette.pick_fn == code_action_chosen) {
-      if (failed) {
-        c->error_ready = false;
-        snprintf(E.palette.pick_empty, sizeof(E.palette.pick_empty), "Failed: %s", c->last_error);
-      } else {
-        snprintf(E.palette.pick_empty, sizeof(E.palette.pick_empty), "No code actions here");
-        for (int i = 0; i < c->action_count; i++)
-          palette_pick_add(&E.palette, c->actions[i].title,
-                           c->actions[i].preferred ? "preferred" : c->actions[i].kind);
-      }
-      palette_pick_done(&E.palette);
-    }
-  }
-  if (E.palette.visible && E.palette.wants_symbols) palette_symbols_requested();
-  if (g_symbols.pending && g_symbols.client == c && (c->symbols_ready || c->error_ready)) {
-    g_symbols.pending = false;
-    bool failed = !c->symbols_ready;
-    c->symbols_ready = false;
-    if (E.palette.visible && E.palette.mode == PALETTE_PICK && E.palette.pick_fn == symbol_chosen) {
-      if (failed) {
-        c->error_ready = false;
-        snprintf(E.palette.pick_empty, sizeof(E.palette.pick_empty), "Failed: %s", c->last_error);
-      } else {
-        snprintf(E.palette.pick_empty, sizeof(E.palette.pick_empty), "No symbols in this file");
-        for (int i = 0; i < c->symbol_count; i++) {
-          const LSPSymbol *sym = &c->symbols[i];
-          char label[160], detail[96];
-          int indent = sym->depth * 2 < 16 ? sym->depth * 2 : 16;
-          snprintf(label, sizeof(label), "%*s%s", indent, "", sym->name);
-          snprintf(detail, sizeof(detail), "%s \xc2\xb7 Ln %d", symbol_kind_name(sym->kind),
-                   sym->line + 1);
-          palette_pick_add(&E.palette, label, detail);
-        }
-      }
-      palette_pick_done(&E.palette);
-    }
-  }
-  if (c->signature_ready) {
-    c->signature_ready = false;
-    E.sig = c->signature;
-    E.sig_visible = c->signature.valid && E.cy == E.sig_line;
-    E.render.full_redraw = true;
-  }
-  if (c->error_ready && !g_rename.pending && !g_format.pending) {
-    c->error_ready = false;
-    render_set_status(&E.render, "%s: %s", c->server_name, c->last_error);
-  }
-}
-
 /* ── Welcome screen ──────────────────────────────────────────── */
 static void render_welcome_screen(void) {
   if (E.filepath) return; /* only show when no file is open */
@@ -7664,7 +5291,8 @@ static void render_welcome_screen(void) {
     "   F1       All Shortcuts",
     "   Ctrl+Q   Quit",
     "",
-    "   :collab <peer>   Start collab",
+    "   :collab <peer>   Co-edit (again: add people)",
+    "   :collab_accept   Join an invitation",
     "   :chat <text>     Send message",
     "",
     "───────────────────────────────────",
@@ -8130,13 +5758,14 @@ static void multi_cursor_enter(void) {
 
 /* ---- main ---- */
 #ifndef FORGE_VERSION
-#define FORGE_VERSION "0.2.0"
+#define FORGE_VERSION "0.3.0"
 #endif
 
 static void print_usage(FILE *out) {
   fprintf(out,
           "Usage: forge [options] [folder] [file[:line[:col]] ...]\n"
           "       forge plugin build <worker.c> [output]\n"
+          "       forge plugin list | info NAME | install DIR | enable NAME | disable NAME | remove NAME\n"
           "\n"
           "Opens each file in its own tab (missing files are created on save).\n"
           "A folder becomes the working directory and opens in the explorer.\n"
@@ -8176,9 +5805,211 @@ static void cli_split_position(const char *arg, char *path, size_t cap,
   }
 }
 
+/* Draw one pane that does not have the keyboard, with its own view state. */
+static void render_other_pane(int other_pane) {
+  RenderState *sr = &E.xr[other_pane];
+  UIRegistry *su = &E.xui[other_pane];
+  int other_idx = E.pane_buffer[other_pane];
+  if (other_idx < 0 || other_idx >= E.buffer_count) other_idx = E.active_buf;
+  BufferEntry *other = &E.buffers[other_idx];
+  E.pane_buffer[E.active_pane] = E.active_buf;
+  E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
+  E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
+  sr->scroll_row = E.pane_scroll_row[other_pane];
+  sr->scroll_col = E.pane_scroll_col[other_pane];
+  sr->theme = &E.theme;
+  sr->cfg = &E.cfg;
+  sr->git = &other->git;
+  sr->lsp = other->lsp_session >= 0 &&
+                       other->lsp_session < E.lsp_session_count
+                           ? E.lsp_sessions[other->lsp_session].client : NULL;
+  sr->tab_count = E.buffer_count;
+  sr->active_tab = other_idx;
+  for (int t = 0; t < E.buffer_count && t < 32; t++)
+    snprintf(sr->tab_names[t], 64, "%s", E.render.tab_names[t]);
+  snprintf(sr->status_msg, sizeof(sr->status_msg), "%s",
+           E.render.status_msg);
+  sr->diag_count = other_idx == E.active_buf ? E.render.diag_count : 0;
+  if (other_idx == E.active_buf && E.render.diag_count > 0)
+    memcpy(sr->diagnostics, E.render.diagnostics,
+           (size_t)E.render.diag_count * sizeof(E.render.diagnostics[0]));
+  sr->selection_active = other_idx == E.active_buf && E.selection_active;
+  sr->bracket_hl = false;
+  sr->search_hits = NULL;
+  sr->bottom_reserved = 0;
+  sr->crlf = other->crlf;
+  sr->sel_anchor_cx = E.anchor_cx;
+  sr->sel_anchor_cy = E.anchor_cy;
+  sr->sel_cursor_cx = E.cx;
+  sr->sel_cursor_cy = E.cy;
+  sr->collab_active = E.collab_active && E.collab_buf &&
+      (other_idx == E.active_buf ? E.buf : E.buffers[other_idx].buf) == E.collab_buf;
+  copy_collab_cursors(sr);
+  utf8_set_tab_width(config_indent_width(
+      &E.cfg, lang_for_path(other_idx == E.active_buf ? E.filepath
+                                                      : other->filepath)->id));
+  if (other_idx == E.active_buf) {
+    render_frame(sr, other->buf, su, E.cx, E.cy);
+  } else {
+    render_frame(sr, other->buf, su, other->cx, other->cy);
+  }
+  E.pane_scroll_row[other_pane] = sr->scroll_row;
+  E.pane_scroll_col[other_pane] = sr->scroll_col;
+}
+
+static bool any_syntax_pending(void) {
+  if (E.render.syntax_pending) return true;
+  for (int i = 0; i < PANES_MAX; i++)
+    if (i != E.active_pane && g_pane_rects[i].present && E.xr[i].syntax_pending) return true;
+  return false;
+}
+
+/* ── Session: reopen what was open in this folder ─────────────── */
+
+static char g_session_root[PATH_MAX];   /* empty = do not save (files were named on the command line) */
+static Session g_session;               /* what to restore, already filtered */
+static bool g_session_have;
+
+/* Git root of the current directory, else the directory itself, resolved. */
+static void session_root_from_cwd(char *out, size_t cap) {
+  char start[PATH_MAX];
+  out[0] = '\0';
+  if (!getcwd(start, sizeof(start))) return;
+  char dir[PATH_MAX];
+  snprintf(dir, sizeof(dir), "%s", start);
+  for (;;) {
+    char probe[PATH_MAX + 8];
+    snprintf(probe, sizeof(probe), "%s/.git", dir);
+    if (access(probe, F_OK) == 0) { snprintf(out, cap, "%s", dir); return; }
+    char *slash = strrchr(dir, '/');
+    if (!slash || slash == dir) break;
+    *slash = '\0';
+  }
+  snprintf(out, cap, "%s", start);
+}
+
+/* Read the saved session and keep only files that are still there. */
+static void session_prepare(void) {
+  g_session_have = false;
+  if (!g_session_root[0]) return;
+  Session raw;
+  if (!session_load(g_session_root, &raw)) return;
+  int map[SESSION_MAX_FILES];
+  Session keep;
+  memset(&keep, 0, sizeof(keep));
+  snprintf(keep.root, sizeof(keep.root), "%s", raw.root);
+  for (int i = 0; i < SESSION_MAX_PANES; i++) keep.pane_file[i] = -1;
+  for (int i = 0; i < raw.file_count; i++) {
+    map[i] = -1;
+    char abs[PATH_MAX];
+    struct stat st;
+    if (!realpath(raw.files[i], abs) || stat(abs, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    if (!session_path_inside(raw.root, abs) || !session_path_storable(abs)) continue;
+    map[i] = keep.file_count;
+    snprintf(keep.files[keep.file_count], SESSION_PATH_MAX, "%s", abs);
+    keep.line[keep.file_count] = raw.line[i];
+    keep.col[keep.file_count] = raw.col[i];
+    keep.file_count++;
+  }
+  if (keep.file_count == 0) return;
+  keep.active = map[raw.active] >= 0 ? map[raw.active] : 0;
+  keep.active_pane = raw.active_pane;
+  for (int i = 0; i < SESSION_MAX_PANES; i++)
+    keep.pane_file[i] = raw.pane_file[i] >= 0 ? map[raw.pane_file[i]] : -1;
+  snprintf(keep.pane_shape, sizeof(keep.pane_shape), "%s", raw.pane_shape);
+  g_session = keep;
+  g_session_have = true;
+}
+
+/* Open the remaining files, put the cursors back, and give each pane its file. */
+static void session_apply(void) {
+  if (!g_session_have) return;
+  int idx[SESSION_MAX_FILES];
+  for (int i = 0; i < g_session.file_count; i++) {
+    if (i > 0) open_file_at_path(g_session.files[i]);
+    idx[i] = buffer_index_for_path(g_session.files[i]);
+  }
+  for (int i = 0; i < g_session.file_count; i++) {
+    if (idx[i] < 0) continue;
+    BufferEntry *be = &E.buffers[idx[i]];
+    Buffer *b = idx[i] == E.active_buf ? E.buf : be->buf;
+    size_t lines = buffer_line_count(b);
+    int row = g_session.line[i];
+    if (lines > 0 && (size_t)row >= lines) row = (int)lines - 1;
+    int col = 0;
+    char *text = buffer_get_line(b, row);
+    if (text) {
+      size_t len = strlen(text);
+      col = g_session.col[i] > (int)len ? (int)len : g_session.col[i];
+      while (col > 0 && ((unsigned char)text[col] & 0xC0) == 0x80) col--;
+      free(text);
+    }
+    if (idx[i] == E.active_buf) { E.cy = row; E.cx = col; }
+    else { be->cy = row; be->cx = col; }
+  }
+  for (int id = 0; id < PANES_MAX; id++) {
+    int f = g_session.pane_file[id];
+    E.pane_buffer[id] = f >= 0 && idx[f] >= 0 ? idx[f] : (idx[g_session.active] >= 0 ? idx[g_session.active] : 0);
+  }
+  if (E.split_view && panes_has(&E.panes, g_session.active_pane)) E.active_pane = g_session.active_pane;
+  int want = E.split_view ? E.pane_buffer[E.active_pane] : idx[g_session.active];
+  if (want < 0) want = 0;
+  switch_buffer(want);
+  E.pane_buffer[E.active_pane] = E.active_buf;
+  if (E.split_view) pane_views_changed();
+  if (g_session.file_count > 1)
+    render_set_status(&E.render, "Restored %d files from your last session", g_session.file_count);
+}
+
+static void session_save_now(void) {
+  if (!g_session_root[0] || !E.cfg.restore_session) return;
+  save_active_buffer();
+  Session s;
+  memset(&s, 0, sizeof(s));
+  snprintf(s.root, sizeof(s.root), "%s", g_session_root);
+  for (int i = 0; i < SESSION_MAX_PANES; i++) s.pane_file[i] = -1;
+  int map[MAX_BUFFERS];
+  for (int bi = 0; bi < E.buffer_count; bi++) {
+    map[bi] = -1;
+    BufferEntry *be = &E.buffers[bi];
+    if (!be->filepath[0] || be->scratch_title[0] || be->recovered_view ||
+        (E.collab_buf && be->buf == E.collab_buf) || s.file_count >= SESSION_MAX_FILES) continue;
+    char abs[PATH_MAX];
+    struct stat st;
+    if (!realpath(be->filepath, abs) || stat(abs, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    if (!session_path_inside(g_session_root, abs) || !session_path_storable(abs)) continue;
+    map[bi] = s.file_count;
+    snprintf(s.files[s.file_count], SESSION_PATH_MAX, "%s", abs);
+    s.line[s.file_count] = be->cy;
+    s.col[s.file_count] = be->cx;
+    s.file_count++;
+  }
+  if (s.file_count == 0) {          /* nothing left open: forget the old session */
+    char file[PATH_MAX + 64];
+    if (session_file_for(g_session_root, file, sizeof(file))) unlink(file);
+    return;
+  }
+  s.active = map[E.active_buf] >= 0 ? map[E.active_buf] : 0;
+  s.active_pane = E.active_pane;
+  if (E.split_view) {
+    panes_to_string(&E.panes, s.pane_shape, sizeof(s.pane_shape));
+    /* Stored in tree order: panes_from_string numbers the panes that way. */
+    int order[PANES_MAX];
+    int n = panes_leaf_order(&E.panes, order);
+    for (int k = 0; k < n && k < SESSION_MAX_PANES; k++) {
+      int b = order[k] == E.active_pane ? E.active_buf : E.pane_buffer[order[k]];
+      s.pane_file[k] = b >= 0 && b < E.buffer_count ? map[b] : -1;
+      if (order[k] == E.active_pane) s.active_pane = k;
+    }
+  }
+  (void)session_save(&s);
+}
+
 int main(int argc, char **argv) {
-  if (argc >= 2 && strcmp(argv[1], "plugin") == 0)
+  if (argc >= 2 && strcmp(argv[1], "plugin") == 0) {
+    pluginmgr_set_forge_version(FORGE_VERSION);
     return plugin_cli(argc - 1, argv + 1);
+  }
 
   static CliFile cli_files[MAX_BUFFERS];
   static char cli_paths[MAX_BUFFERS][1024];
@@ -8273,6 +6104,14 @@ int main(int argc, char **argv) {
     return 2;
   }
   config_load(&E.cfg, config_default_path());
+  g_session_root[0] = '\0';
+  if (cli_count == 0) {       /* named files mean "just edit these": no restore, no save */
+    session_root_from_cwd(g_session_root, sizeof(g_session_root));
+    if (E.cfg.restore_session) {
+      session_prepare();
+      if (g_session_have) E.filepath = g_session.files[0];
+    }
+  }
   E.soft_wrap = E.cfg.soft_wrap;
   E.goal_col = -1;
   E.config_inotify_fd = inotify_init1(IN_NONBLOCK);
@@ -8296,21 +6135,33 @@ int main(int argc, char **argv) {
   E.buffers[0].crlf = first_crlf;
   atexit(emergency_write_swaps);
   E.active_buf = 0;
-  E.pane_buffer[0] = 0;
-  E.pane_buffer[1] = 0;
+  for (int i = 0; i < PANES_MAX; i++) E.pane_buffer[i] = 0;
+  panes_init(&E.panes);
+  E.split_view = false;
   E.active_pane = 0;
+  const char *shape_text = g_session_have && g_session.pane_shape[0] ? g_session.pane_shape
+                                                                      : E.cfg.pane_layout;
+  if (shape_text[0]) {                 /* a saved layout: same shape, buffers fill in */
+    PaneTree saved;
+    if (panes_from_string(&saved, shape_text)) {
+      E.panes = saved;
+      E.split_view = E.panes.leaf_count > 1;
+    }
+  }
   E.terminal_cols = term_cols;
 
   ui_init(&E.ui, term_cols, term_rows);
   ui_register_builtins(&E.ui);
   render_init(&E.render, term_cols, term_rows);
-  ui_init(&E.split_ui, term_cols / 2, term_rows);
-  ui_register_builtins(&E.split_ui);
-  render_init(&E.split_render, term_cols / 2, term_rows);
+  for (int i = 0; i < PANES_MAX; i++) {
+    ui_init(&E.xui[i], term_cols / 2, term_rows);
+    ui_register_builtins(&E.xui[i]);
+    render_init(&E.xr[i], term_cols / 2, term_rows);
+    render_set_theme(&E.xr[i], &E.theme);
+    E.xr[i].cfg = &E.cfg;
+  }
   render_set_theme(&E.render, &E.theme);
-  render_set_theme(&E.split_render, &E.theme);
   E.render.cfg = &E.cfg;
-  E.split_render.cfg = &E.cfg;
   E.render.lsp = (struct LSPClient *)E.lsp;
 
   /* ── Initialize undo ──────────────────────────────────── */
@@ -8451,6 +6302,8 @@ int main(int argc, char **argv) {
                       "F6", cmd_focus_next_panel, NULL);
   palette_add_command(&E.palette, "Move Panel", "Dock the focused panel left, right, top or bottom",
                       "", cmd_move_panel, NULL);
+  palette_add_command(&E.palette, "Maximize Panel", "Give the focused panel all the room; the editor shrinks to its minimum", "",
+                      cmd_maximize_panel, NULL);
   palette_add_command(&E.palette, "Grow Panel", "Make the focused panel's slot bigger",
                       "", cmd_grow_panel, NULL);
   palette_add_command(&E.palette, "Shrink Panel", "Make the focused panel's slot smaller",
@@ -8518,6 +6371,34 @@ int main(int argc, char **argv) {
                       cmd_paste_clipboard, NULL);
   palette_add_command(&E.palette, "Toggle Split View", "Show two editor panes",
                       "Ctrl+\\", cmd_toggle_split, NULL);
+  palette_add_command(&E.palette, "Split Right", "Add a pane to the right of this one", "",
+                      cmd_split_right, NULL);
+  palette_add_command(&E.palette, "Split Down", "Add a pane below this one", "",
+                      cmd_split_down, NULL);
+  palette_add_command(&E.palette, "Close Pane", "Close this pane (the buffer stays open)", "",
+                      cmd_close_pane, NULL);
+  palette_add_command(&E.palette, "Next Pane", "Move the keyboard to the next pane", "Ctrl+W",
+                      cmd_next_pane, NULL);
+  palette_add_command(&E.palette, "Focus Pane Left", "Move to the pane on the left", "",
+                      cmd_focus_left, NULL);
+  palette_add_command(&E.palette, "Focus Pane Right", "Move to the pane on the right", "",
+                      cmd_focus_right, NULL);
+  palette_add_command(&E.palette, "Focus Pane Up", "Move to the pane above", "",
+                      cmd_focus_up, NULL);
+  palette_add_command(&E.palette, "Focus Pane Down", "Move to the pane below", "",
+                      cmd_focus_down, NULL);
+  palette_add_command(&E.palette, "Swap Panes", "Exchange this pane with the next one", "",
+                      cmd_swap_panes, NULL);
+  palette_add_command(&E.palette, "Pane Wider", "Give this pane more columns", "",
+                      cmd_pane_wider, NULL);
+  palette_add_command(&E.palette, "Pane Narrower", "Give this pane fewer columns", "",
+                      cmd_pane_narrower, NULL);
+  palette_add_command(&E.palette, "Pane Taller", "Give this pane more rows", "",
+                      cmd_pane_taller, NULL);
+  palette_add_command(&E.palette, "Pane Shorter", "Give this pane fewer rows", "",
+                      cmd_pane_shorter, NULL);
+  palette_add_command(&E.palette, "Maximize Pane", "Show only this pane; run again to restore", "",
+                      cmd_zoom_pane, NULL);
   scripts_rescan(true);
 
   /* ── Start/reuse the language server for this workspace ── */
@@ -8562,6 +6443,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < cli_count; i++)
     open_file_at_path(cli_files[i].path);
   if (cli_count > 1) switch_buffer(0);
+  session_apply();
   for (int i = 0; i < cli_count && i < E.buffer_count; i++) {
     if (cli_files[i].line <= 0) continue;
     BufferEntry *be = &E.buffers[i];
@@ -8578,6 +6460,7 @@ int main(int argc, char **argv) {
   }
   if (cli_count > 1)
     render_set_status(&E.render, "Opened %d files — Ctrl+PgUp/PgDn to switch", cli_count);
+  report_config_loaded(false);
 
   while (E.running) {
     int key = 0;
@@ -8612,8 +6495,7 @@ int main(int argc, char **argv) {
       g_resized = 0;
       if (input_get_term_size(&term_rows, &term_cols) == 0) {
         E.term_rows = term_rows;
-        E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
-        E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
+        save_pane_scrolls();
         configure_render_views(term_rows, term_cols);
         restore_pane_scrolls();
       }
@@ -8638,7 +6520,7 @@ int main(int argc, char **argv) {
           theme_load(&E.theme, E.cfg.theme_name);
           render_set_theme(&E.render, &E.theme);
           refresh_render_views_from_config();
-          render_set_status(&E.render, "config reloaded");
+          report_config_loaded(true);
           /* Re-add watch in case inode changed */
           if (E.config_watch_fd == -1)
             E.config_watch_fd = watch_config_dir(E.config_inotify_fd);
@@ -8661,7 +6543,7 @@ int main(int argc, char **argv) {
           theme_load(&E.theme, E.cfg.theme_name);
           render_set_theme(&E.render, &E.theme);
           refresh_render_views_from_config();
-          render_set_status(&E.render, "config reloaded");
+          report_config_loaded(true);
         }
       }
     }
@@ -8673,6 +6555,17 @@ int main(int argc, char **argv) {
       if (ms_since(&last_scan) >= 1000) {
         clock_gettime(CLOCK_MONOTONIC, &last_scan);
         scripts_rescan(false);
+        if (E.collab_active) {
+          collab_report_seen();
+          if (collab_pending() && time(NULL) - E.collab_pending_since >= 8)
+            collab_end("the editing link stopped answering");
+        }
+        if (E.cfg.allow_plugin_workers) {
+          int moved = 0;
+          for (int i = 0; i < E.plugins.search_path_count; i++)
+            moved += plugin_workers_reconcile(&E.plugins, E.plugins.search_paths[i], i);
+          if (moved) render_set_status(&E.render, "Plugins updated (%d change%s)", moved, moved == 1 ? "" : "s");
+        }
       }
       scripts_refresh_if_moved();
       gutter_update();
@@ -8769,7 +6662,7 @@ int main(int argc, char **argv) {
     sync_focus_flags();
     if (E.explorer.visible) refresh_git_status(false);
     E.render.soft_wrap = E.soft_wrap;
-    E.split_render.soft_wrap = E.soft_wrap;
+    for (int i = 0; i < PANES_MAX; i++) E.xr[i].soft_wrap = E.soft_wrap;
     /* Populate tab bar state */
     E.render.tab_count  = E.buffer_count;
     E.render.active_tab = E.active_buf;
@@ -8788,11 +6681,7 @@ int main(int argc, char **argv) {
       }
     }
     E.render.collab_active = E.collab_active && E.buf == E.collab_buf;
-    E.render.collab_peer_cursor_line = E.collab_peer_cursor_line;
-    E.render.collab_peer_cursor_col = E.collab_peer_cursor_col;
-    E.render.collab_peer_cursor_known = E.collab_peer_cursor_known;
-    E.render.collab_peer_has_color = E.collab_peer_has_color;
-    memcpy(E.render.collab_peer_rgb, E.collab_peer_rgb, 3);
+    copy_collab_cursors(&E.render);
     E.render.extra_cursor_count = E.extra_cursor_count;
     for (int i = 0; i < E.extra_cursor_count; i++) {
       E.render.extra_cx[i] = E.extra_cx[i];
@@ -8830,68 +6719,16 @@ int main(int argc, char **argv) {
         E.render.bracket_col[k] = bk_c[k];
       }
     }
-    E.render.modal_editing = E.cfg.modal_editing;
-    E.render.insert_mode = E.modal_insert_mode;
-    E.render.visual_mode = E.modal_visual_mode;
     E.render.sel_anchor_cx = E.anchor_cx;
     E.render.sel_anchor_cy = E.anchor_cy;
     E.render.sel_cursor_cx = E.cx;
     E.render.sel_cursor_cy = E.cy;
     if (E.split_view) {
-      int other_pane = 1 - E.active_pane;
-      int other_idx = E.pane_buffer[other_pane];
-      if (other_idx < 0 || other_idx >= E.buffer_count) other_idx = E.active_buf;
-      BufferEntry *other = &E.buffers[other_idx];
       E.pane_buffer[E.active_pane] = E.active_buf;
       E.pane_scroll_row[E.active_pane] = E.render.scroll_row;
       E.pane_scroll_col[E.active_pane] = E.render.scroll_col;
-      E.split_render.scroll_row = E.pane_scroll_row[other_pane];
-      E.split_render.scroll_col = E.pane_scroll_col[other_pane];
-      E.split_render.theme = &E.theme;
-      E.split_render.cfg = &E.cfg;
-      E.split_render.git = &other->git;
-      E.split_render.lsp = other->lsp_session >= 0 &&
-                           other->lsp_session < E.lsp_session_count
-                               ? E.lsp_sessions[other->lsp_session].client : NULL;
-      E.split_render.tab_count = E.buffer_count;
-      E.split_render.active_tab = other_idx;
-      for (int t = 0; t < E.buffer_count && t < 32; t++)
-        snprintf(E.split_render.tab_names[t], 64, "%s", E.render.tab_names[t]);
-      snprintf(E.split_render.status_msg, sizeof(E.split_render.status_msg), "%s",
-               E.render.status_msg);
-      E.split_render.diag_count = other_idx == E.active_buf ? E.render.diag_count : 0;
-      if (other_idx == E.active_buf && E.render.diag_count > 0)
-        memcpy(E.split_render.diagnostics, E.render.diagnostics,
-               (size_t)E.render.diag_count * sizeof(E.render.diagnostics[0]));
-      E.split_render.selection_active = other_idx == E.active_buf && E.selection_active;
-      E.split_render.bracket_hl = false;
-      E.split_render.search_hits = NULL;
-      E.split_render.bottom_reserved = 0;
-      E.split_render.crlf = other->crlf;
-      E.split_render.sel_anchor_cx = E.anchor_cx;
-      E.split_render.sel_anchor_cy = E.anchor_cy;
-      E.split_render.sel_cursor_cx = E.cx;
-      E.split_render.sel_cursor_cy = E.cy;
-      E.split_render.modal_editing = E.cfg.modal_editing;
-      E.split_render.insert_mode = E.modal_insert_mode;
-      E.split_render.visual_mode = other_idx == E.active_buf && E.modal_visual_mode;
-      E.split_render.collab_active = E.collab_active && E.collab_buf &&
-          (other_idx == E.active_buf ? E.buf : E.buffers[other_idx].buf) == E.collab_buf;
-      E.split_render.collab_peer_cursor_line = E.collab_peer_cursor_line;
-      E.split_render.collab_peer_cursor_col = E.collab_peer_cursor_col;
-      E.split_render.collab_peer_cursor_known = E.collab_peer_cursor_known;
-      E.split_render.collab_peer_has_color = E.collab_peer_has_color;
-      memcpy(E.split_render.collab_peer_rgb, E.collab_peer_rgb, 3);
-      utf8_set_tab_width(config_indent_width(
-          &E.cfg, lang_for_path(other_idx == E.active_buf ? E.filepath
-                                                          : other->filepath)->id));
-      if (other_idx == E.active_buf) {
-        render_frame(&E.split_render, other->buf, &E.split_ui, E.cx, E.cy);
-      } else {
-        render_frame(&E.split_render, other->buf, &E.split_ui, other->cx, other->cy);
-      }
-      E.pane_scroll_row[other_pane] = E.split_render.scroll_row;
-      E.pane_scroll_col[other_pane] = E.split_render.scroll_col;
+      for (int id = 0; id < PANES_MAX; id++)
+        if (id != E.active_pane && g_pane_rects[id].present) render_other_pane(id);
     }
     /* Tab stops follow the active buffer's language; the same width is
        used by cursor movement until the next frame. */
@@ -8976,6 +6813,8 @@ int main(int argc, char **argv) {
       ipc_try_connect(&E.ipc);
     }
 
+    /* A big C file is still being parsed in slices: come back quickly. */
+    input_set_idle_ms(any_syntax_pending() ? 2 : 0);
     key = input_read_key();
   dispatch_key:
 
@@ -9005,7 +6844,7 @@ int main(int argc, char **argv) {
       continue;
     }
     if (E.macro.recording && !replayed && key != KEY_FOCUS_OUT &&
-        !(key >= KEY_MOUSE_LEFT && key <= KEY_ALT_MOUSE_LEFT)) {
+        !(key >= KEY_MOUSE_LEFT && key <= KEY_MOUSE_UP)) {
       if (!macro_record(&E.macro, key))
         render_set_status(&E.render, "Macro stopped: more than %d keys", MACRO_MAX_KEYS);
     }
@@ -9064,6 +6903,10 @@ int main(int argc, char **argv) {
       E.render.full_redraw = true;
       continue;
     }
+
+    /* [keys]: user bindings come before every built-in key, but not before
+       a prompt or the palette, which own the keyboard while they are open. */
+    if (run_user_binding(key)) continue;
 
     /* ── Dock panels ─────────────────────────────────── */
     if (key == KEY_F6) {
@@ -9212,7 +7055,7 @@ int main(int argc, char **argv) {
        cursor. Chords (Ctrl, Alt, F-keys) are editor commands: they hand
        focus back to the editor and then run. */
     if (E.focus[0]) {
-      bool event = (key >= KEY_MOUSE_LEFT && key <= KEY_ALT_MOUSE_LEFT) ||
+      bool event = (key >= KEY_MOUSE_LEFT && key <= KEY_MOUSE_UP) ||
                    key == KEY_FOCUS_IN || key == KEY_FOCUS_OUT;
       bool chord = (key > 0 && key < 32 && key != '\t' && key != '\r' && key != '\n' &&
                     key != 8 && key != KEY_ESC) ||
@@ -9367,8 +7210,7 @@ int main(int argc, char **argv) {
       if (E.selection_active) {
         cmd_copy_selection(NULL);
         E.selection_active = false;
-        E.modal_visual_mode = false;
-        E.render.full_redraw = true;
+              E.render.full_redraw = true;
         continue;
       }
       render_set_status(&E.render, E.modified
@@ -9407,8 +7249,6 @@ int main(int argc, char **argv) {
       cmd_paste_clipboard(NULL);
       continue;
     }
-
-    if (modal_translate_key(&key)) continue;
 
     if (key == KEY_CTRL_BACKSLASH) {
       cmd_toggle_split(NULL);
@@ -9459,6 +7299,36 @@ int main(int argc, char **argv) {
       continue;
     }
 
+    /* ── Dragging a pane divider ─────────────────────── */
+    {
+      static int drag_div = -1;                       /* index into g_pane_divs */
+      if (key == KEY_MOUSE_UP) { drag_div = -1; continue; }
+      if (key == KEY_MOUSE_DRAG) {
+        if (drag_div >= 0 && drag_div < g_pane_div_count && E.split_view && !E.pane_zoom) {
+          PaneDivider dv = g_pane_divs[drag_div];
+          int mcol = g_mouse_x + 1;
+          int pct = (mcol - dv.area.col) * 100 / (dv.area.w > 1 ? dv.area.w - 1 : 1);
+          int old_ratio = E.panes.node[dv.node].ratio;
+          if (panes_set_ratio(&E.panes, dv.node, pct)) {
+            if (panes_fit(&E.panes)) { g_pane_gen++; pane_views_changed(); }
+            else E.panes.node[dv.node].ratio = old_ratio;
+          }
+        }
+        continue;
+      }
+      if (key == KEY_MOUSE_LEFT && E.split_view && !E.pane_zoom) {
+        drag_div = -1;
+        int mr = g_mouse_y + 1, mc = g_mouse_x + 1;
+        for (int k = 0; k < g_pane_div_count; k++)
+          if (mc == g_pane_divs[k].col && mr >= g_pane_divs[k].row &&
+              mr < g_pane_divs[k].row + g_pane_divs[k].len) {
+            drag_div = k;
+            break;
+          }
+        if (drag_div >= 0) continue;                   /* a click on a divider */
+      }
+    }
+
     /* ── Mouse events ────────────────────────────────── */
     if (key == KEY_MOUSE_LEFT || key == KEY_ALT_MOUSE_LEFT ||
         key == KEY_MOUSE_SCROLL_UP || key == KEY_MOUSE_SCROLL_DOWN) {
@@ -9472,16 +7342,19 @@ int main(int argc, char **argv) {
       int line = 0, col = 0;
       bool mapped = false;
       if (E.split_view) {
-        int right_start = c.col + split_left_width(c.w) + 1;
-        int clicked_pane = mcol < right_start ? 0 : 1;
+        int clicked_pane = -1;
+        for (int id = 0; id < PANES_MAX; id++)
+          if (g_pane_rects[id].present && in_rect(g_pane_rects[id].rect, mrow, mcol))
+            clicked_pane = id;
+        if (clicked_pane < 0) continue;            /* on a divider */
         if (clicked_pane != E.active_pane) {
           /* Map with the view that drew that pane, then switch to it. */
-          int oi = E.pane_buffer[1 - E.active_pane];
+          int oi = E.pane_buffer[clicked_pane];
           Buffer *ob = (oi >= 0 && oi < E.buffer_count && oi != E.active_buf)
                            ? E.buffers[oi].buf : E.buf;
-          mapped = render_screen_to_pos(&E.split_render, ob, mrow, mcol, &line, &col);
-          focus_other_pane();
-          apply_layout(false); /* the views swapped columns */
+          mapped = render_screen_to_pos(&E.xr[clicked_pane], ob, mrow, mcol, &line, &col);
+          focus_pane(clicked_pane);
+          apply_layout(false); /* the views swapped places */
           if (!mapped && key != KEY_MOUSE_SCROLL_UP && key != KEY_MOUSE_SCROLL_DOWN)
             continue;
         }
@@ -9616,7 +7489,7 @@ int main(int argc, char **argv) {
     }
 
     /* ── Deactivate selection on non-selection keys ──── */
-    if (E.selection_active && !E.modal_visual_mode) {
+    if (E.selection_active) {
       /* Ctrl+C copies selection instead of deactivating */
       if (key == KEY_CTRL_C) {
         cmd_copy_selection(NULL);
@@ -10026,6 +7899,7 @@ int main(int argc, char **argv) {
   }
 
   /* ── Cleanup ──────────────────────────────────────────── */
+  session_save_now();
   for (int si = 0; si < E.lsp_session_count; si++) {
     LSPClient *client = E.lsp_sessions[si].client;
     if (!client) continue;
@@ -10049,8 +7923,7 @@ int main(int argc, char **argv) {
   (void)write(STDOUT_FILENO, "\x1b[0m", 4);       /* reset colors */
 
   render_free(&E.render);
-  render_free(&E.split_render);
-  free(E.modal_register);
+  for (int i = 0; i < PANES_MAX; i++) render_free(&E.xr[i]);
 
   /* Free all open buffers and their undo stacks */
   save_active_buffer();
@@ -10069,7 +7942,6 @@ int main(int argc, char **argv) {
   fs_vm_free(&E.scripts);
   ipc_free(&E.ipc);
   free(E.collab_snapshot);
-  free(E.collab_incoming);
   if (E.config_inotify_fd != -1) {
     if (E.config_watch_fd != -1) {
       inotify_rm_watch(E.config_inotify_fd, E.config_watch_fd);

@@ -31,11 +31,15 @@ typedef struct {
     bool  use_spaces;
     bool  show_line_numbers;
     bool  mouse_enabled;
-    bool  modal_editing;
+    bool  modal_ignored;        /* old [editor] modal = true: no longer supported */
     int   scrolloff;
     char  theme_name[64];
 
-    /* [keybinds] — stored as name strings, resolved at runtime */
+    /* [keys]: user key bindings, checked before the built-in keys */
+#define FORGE_MAX_KEYBINDS 64
+    struct { int key; char name[32]; char command[96]; } keys[FORGE_MAX_KEYBINDS];
+    int   key_count;
+    char  load_warning[200];    /* first problem found in the files, shown once */
 
     /* [lsp] */
     bool  lsp_auto_detect;
@@ -67,6 +71,7 @@ typedef struct {
     bool  trim_trailing_whitespace;
     bool  final_newline;
     bool  soft_wrap;
+    bool  restore_session;      /* [ui] restore_session: reopen last files and panes */
 
     /* Slot-based UI widgets config */
     char  gutter_widgets[8][64];
@@ -82,6 +87,7 @@ typedef struct {
     char  layout_name[32];      /* preset the slots started from */
     bool  always_show_tabs;     /* [ui] tabs = "always" */
     int   split_ratio;          /* percentage allocated to the left split pane */
+    char  pane_layout[96];      /* [ui] panes = "s50(p,t60(p,p))": shape of the editor panes */
 
     /* [plugins] and [scripts] */
     bool  allow_plugin_workers;

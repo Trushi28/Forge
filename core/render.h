@@ -98,13 +98,16 @@ typedef struct RenderState {
     struct ForgeWidget *widgets[32];
     int widget_count;
 
-    /* Collab peer state */
+    /* Collab: one cursor per other person in the session */
     bool collab_active;
-    int  collab_peer_cursor_line;   /* 0-based line                     */
-    int  collab_peer_cursor_col;    /* byte column                       */
-    bool collab_peer_cursor_known;  /* the peer has reported a position  */
-    bool collab_peer_has_color;
-    unsigned char collab_peer_rgb[3];
+    int  collab_cursor_count;
+    struct {
+        int  line;                  /* 0-based line                      */
+        int  col;                   /* byte column                       */
+        bool known;                 /* they have reported a position     */
+        bool has_color;
+        unsigned char rgb[3];
+    } collab_cursors[8];
 
     /* Multi-cursor */
     int  extra_cx[16];
@@ -118,9 +121,6 @@ typedef struct RenderState {
 
     /* References panel */
     bool refs_panel_visible;
-    bool modal_editing;
-    bool insert_mode;
-    bool visual_mode;
 
     /* Bracket pair to highlight (line, byte col), when bracket_hl is set */
     bool bracket_hl;
@@ -148,9 +148,11 @@ typedef struct RenderState {
     /* Cached tree-sitter C highlights, refreshed by Buffer identity/revision. */
     uint64_t syntax_buffer_identity;
     uint64_t syntax_buffer_revision;
-    bool syntax_cache_checked;
-    uint8_t *syntax_tokens;
+    bool syntax_ready;            /* tree matches syntax_buffer_revision */
+    bool syntax_pending;          /* first parse still running: redraw soon */
+    uint8_t *syntax_tokens;       /* whole-buffer array, filled one window at a time */
     size_t syntax_token_len;
+    size_t syntax_win_start, syntax_win_end;
 } RenderState;
 
 void ui_register_builtins(UIRegistry *ui);

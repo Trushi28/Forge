@@ -339,14 +339,13 @@ async fn data_channel_loop(
             break;
         };
         match event {
-            DataChannelEvent::OnOpen => {
-                if !sent_hello {
+            DataChannelEvent::OnOpen
+                if !sent_hello => {
                     if channel.send_text(&hello_text).await.is_err() {
                         break;
                     }
                     sent_hello = true;
                 }
-            }
             DataChannelEvent::OnMessage(message) => {
                 if message.data.len() > MAX_DATA_CHANNEL_FRAME {
                     break;

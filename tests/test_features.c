@@ -3,6 +3,7 @@
  * original core: prompts, crash recovery, key parsing, text operations,
  * macros, layout and more. Included by test_main.c (shares its harness).
  */
+#include <signal.h>
 #include "../core/input.h"
 #include "../core/prompt.h"
 #include "../core/recovery.h"
@@ -1090,6 +1091,102 @@ static void test_plugin_worker_protocol_v3(void) {
     else unsetenv("XDG_CONFIG_HOME");
 }
 
+
+/* A managed worker may only do what its manifest asks for. */
+static void test_plugin_manifest_enforced(void) {
+    if (!plugin_worker_sandbox_available()) {
+        puts("SKIP — Bubblewrap namespaces are unavailable in this environment");
+        tests_skipped++;
+        return;
+    }
+    char dir[] = "/tmp/forge-manifest-XXXXXX";
+    ASSERT_NOT_NULL(mkdtemp(dir));
+    const char *old = getenv("XDG_CONFIG_HOME");
+    char *old_copy = old ? strdup(old) : NULL;
+    setenv("XDG_CONFIG_HOME", dir, 1);
+    char source[256], src_dir[300], plugin_dir[512], path[800], msg[300];
+    snprintf(src_dir, sizeof src_dir, "%s/src", dir);
+    mkdir(src_dir, 0700);
+    snprintf(source, sizeof source, "%s/limited.c", src_dir);
+    FILE *f = fopen(source, "w");
+    ASSERT_NOT_NULL(f);
+    fputs("#include <stdio.h>\n#include <string.h>\n"
+          "int main(void) { char ev[8192];\n"
+          "while (fgets(ev, sizeof ev, stdin)) {\n"
+          " if (strstr(ev, \"\\\"event\\\":\\\"save\\\"\")) {\n"
+          "  puts(\"{\\\"protocol\\\":3,\\\"action\\\":\\\"replace_selection\\\",\\\"text\\\":\\\"R\\\"}\");\n"
+          "  puts(\"{\\\"protocol\\\":3,\\\"action\\\":\\\"goto\\\",\\\"line\\\":5,\\\"col\\\":3}\");\n"
+          "  puts(\"{\\\"protocol\\\":3,\\\"action\\\":\\\"set_status\\\",\\\"text\\\":\\\"hello\\\"}\");\n"
+          " } fflush(stdout); } return 0; }\n", f);
+    fclose(f);
+    char *build_args[] = {"plugin", "build", source};
+    ASSERT_EQ_INT(plugin_cli(3, build_args), 0);
+
+    /* package it as a managed plugin that may only touch the status bar */
+    char built[800];
+    snprintf(plugin_dir, sizeof plugin_dir, "%s/forge/plugins", dir);
+    snprintf(built, sizeof built, "%s/limited.forge-plugin", plugin_dir);
+    snprintf(path, sizeof path, "%s/limited.forge-plugin", src_dir);
+    ASSERT_EQ_INT(rename(built, path), 0);
+    snprintf(path, sizeof path, "%s/forge-plugin.toml", src_dir);
+    f = fopen(path, "w");
+    ASSERT_NOT_NULL(f);
+    fputs("name = \"limited\"\nversion = \"0.1.0\"\nkind = \"worker\"\n"
+          "entry = \"limited.forge-plugin\"\npermissions = [\"status\"]\n", f);
+    fclose(f);
+    CHECK(pluginmgr_install(plugin_dir, src_dir, msg, sizeof msg), "assertion");
+
+    PluginHost host;
+    RenderState render = {0};
+    EditorContext ctx = {0};
+    ctx.render = &render;
+    ctx.replace_selection = wk_replace;
+    ctx.set_status_field = wk_status;
+    ctx.goto_pos = wk_goto;
+    memset(&wk, 0, sizeof wk);
+    plugin_host_init(&host);
+    plugin_set_editor_context(&ctx);
+
+    /* installed but not enabled: nothing starts */
+    ASSERT_EQ_INT(plugin_workers_load_dir(&host, plugin_dir), 0);
+    CHECK(pluginmgr_set_enabled(plugin_dir, "limited", true, msg, sizeof msg), "assertion");
+    ASSERT_EQ_INT(plugin_workers_load_dir(&host, plugin_dir), 1);
+    ASSERT_EQ_STR(host.workers[0].name, "limited");
+
+    plugin_on_save(&host, "/tmp/x.c");
+    for (int i = 0; i < 500 && !wk.status[0]; i++) {
+        usleep(1000);
+        plugin_workers_poll(&host);
+    }
+    ASSERT_EQ_STR(wk.status, "hello");          /* allowed */
+    ASSERT_EQ_STR(wk.replaced, "");             /* refused: no "edit" */
+    ASSERT_EQ_INT(wk.line, 0);                  /* refused: no "edit" */
+    CHECK(strstr(render.status_msg, "no \"edit\" permission") != NULL, "assertion");
+
+    /* disabling and enabling take effect without a restart */
+    pid_t pid = host.workers[0].pid;
+    ASSERT_EQ_INT(plugin_workers_reconcile(&host, plugin_dir, 0), 0);   /* already as wanted */
+    usleep(20000);   /* make sure the next write gets a new mtime */
+    CHECK(pluginmgr_set_enabled(plugin_dir, "limited", false, msg, sizeof msg), "disable");
+    ASSERT_EQ_INT(plugin_workers_reconcile(&host, plugin_dir, 0), 1);
+    CHECK(kill(pid, 0) != 0, "the disabled worker process is gone");
+    ASSERT_EQ_INT(host.worker_count, 0);
+    ASSERT_EQ_INT(plugin_workers_reconcile(&host, plugin_dir, 0), 0);   /* nothing changed since */
+    usleep(20000);
+    CHECK(pluginmgr_set_enabled(plugin_dir, "limited", true, msg, sizeof msg), "enable again");
+    ASSERT_EQ_INT(plugin_workers_reconcile(&host, plugin_dir, 0), 1);
+    ASSERT_EQ_INT(host.worker_count, 1);
+    CHECK(host.workers[0].running && host.workers[0].managed, "started again, as managed");
+
+    plugin_host_free(&host);
+    plugin_set_editor_context(NULL);
+    char cmd[900];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+    (void)system(cmd);
+    if (old_copy) { setenv("XDG_CONFIG_HOME", old_copy, 1); free(old_copy); }
+    else unsetenv("XDG_CONFIG_HOME");
+}
+
 /* ── Undo tree ──────────────────────────────────────────────── */
 
 /* Apply undo steps to a plain string, the way the editor does. */
@@ -1252,6 +1349,7 @@ static void run_feature_tests(void) {
     RUN_TEST(test_forgescript_commands_widgets_and_actions);
     RUN_TEST(test_forgescript_reports_errors);
     RUN_TEST(test_plugin_worker_protocol_v3);
+    RUN_TEST(test_plugin_manifest_enforced);
     printf("\n" ANSI_BOLD "── Undo Tree Tests ──" ANSI_RESET "\n");
     RUN_TEST(test_undo_tree_branches_and_jumps);
     RUN_TEST(test_undo_saved_state);

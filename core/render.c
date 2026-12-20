@@ -101,14 +101,15 @@ void render_init(RenderState *r, int width, int height) {
     r->widget_count  = 0;
     memset(r->widgets, 0, sizeof(r->widgets));
     r->collab_active = false;
-    r->collab_peer_cursor_line = 0;
-    r->collab_peer_cursor_col  = 0;
+    r->collab_cursor_count = 0;
     r->extra_cursor_count = 0;
     memset(r->extra_cx, 0, sizeof(r->extra_cx));
     memset(r->extra_cy, 0, sizeof(r->extra_cy));
     r->syntax_buffer_identity = 0;
     r->syntax_buffer_revision = 0;
-    r->syntax_cache_checked = false;
+    r->syntax_ready = false;
+    r->syntax_pending = false;
+    r->syntax_win_start = r->syntax_win_end = 0;
     r->syntax_tokens = NULL;
     r->syntax_token_len = 0;
     alloc_cell_bufs(r);
@@ -524,39 +525,79 @@ static bool filename_uses_tree_sitter_c(const char *filename) {
     return ext && (!strcmp(ext, ".c") || !strcmp(ext, ".h"));
 }
 
+/* Bring the C parse tree up to this buffer revision. The first parse of a big
+   file runs in slices (a few ms per frame) and the built-in tokenizer colors
+   the text until it is done; edits afterwards are incremental. */
+#define SYNTAX_FIRST_SLICE_US 6000    /* first frame appears quickly            */
+#define SYNTAX_NEXT_SLICE_US  30000   /* later frames do more of the parse      */
+#define SYNTAX_WINDOW_BEHIND 16384
+#define SYNTAX_WINDOW_AHEAD 49152
+
 static bool update_tree_sitter_cache(RenderState *r, Buffer *b,
                                      SyntaxLanguage language) {
+    bool was_pending = r->syntax_pending;
+    r->syntax_pending = false;
     if (language != SYNTAX_C || !b) return false;
-    if (r->syntax_cache_checked &&
-        r->syntax_buffer_identity == b->identity &&
-        r->syntax_buffer_revision == b->revision)
-        return r->syntax_tokens != NULL;
+    bool same = r->syntax_buffer_identity == b->identity &&
+                r->syntax_buffer_revision == b->revision;
+    if (same && r->syntax_ready) return true;
 
-    free(r->syntax_tokens);
-    r->syntax_tokens = NULL;
-    r->syntax_token_len = 0;
+    SyntaxStatus st = syntax_c_state(b->identity, b->revision);
+    if (st == SYNTAX_STALE || st == SYNTAX_PENDING) {
+        char *text = NULL;
+        size_t len = buffer_total_len(b);
+        if (st == SYNTAX_STALE) {
+            text = buffer_get_text(b);
+            if (!text) return false;
+        }
+        st = syntax_c_sync(b->identity, b->revision, text, len,
+                           was_pending ? SYNTAX_NEXT_SLICE_US : SYNTAX_FIRST_SLICE_US);
+        free(text);
+    }
+    if (st == SYNTAX_PENDING) {
+        r->syntax_pending = true;
+        r->syntax_ready = false;
+        return false;
+    }
+    if (st != SYNTAX_READY) {
+        r->syntax_ready = false;
+        r->syntax_buffer_identity = b->identity;
+        r->syntax_buffer_revision = b->revision;
+        return false;
+    }
+    size_t len = buffer_total_len(b);
+    if (!same || r->syntax_token_len != len || !r->syntax_tokens) {
+        free(r->syntax_tokens);
+        r->syntax_tokens = calloc(len ? len : 1, 1);
+        if (!r->syntax_tokens) { r->syntax_token_len = 0; return false; }
+        r->syntax_token_len = len;
+    }
     r->syntax_buffer_identity = b->identity;
     r->syntax_buffer_revision = b->revision;
-    r->syntax_cache_checked = true;
-
-    size_t len = buffer_total_len(b);
-    if (len > UINT32_MAX) return false;
-    char *source = buffer_get_text(b);
-    uint8_t *tokens = malloc(len ? len : 1);
-    if (!source || !tokens) {
-        free(source);
-        free(tokens);
-        return false;
-    }
-    bool ok = syntax_highlight_c(source, len, tokens);
-    free(source);
-    if (!ok) {
-        free(tokens);
-        return false;
-    }
-    r->syntax_tokens = tokens;
-    r->syntax_token_len = len;
+    r->syntax_win_start = r->syntax_win_end = 0;
+    r->syntax_ready = true;
     return true;
+}
+
+/* Make sure token kinds exist for bytes [start, end): the query runs over a
+   window around the viewport, not the whole file. */
+static void syntax_ensure_window(RenderState *r, Buffer *b, size_t start, size_t end) {
+    if (!r->syntax_ready || !r->syntax_tokens) return;
+    if (end > r->syntax_token_len) end = r->syntax_token_len;
+    if (start >= end) return;
+    if (r->syntax_win_end > r->syntax_win_start &&
+        start >= r->syntax_win_start && end <= r->syntax_win_end)
+        return;
+    size_t ws = start > SYNTAX_WINDOW_BEHIND ? start - SYNTAX_WINDOW_BEHIND : 0;
+    size_t we = end + SYNTAX_WINDOW_AHEAD;
+    if (we > r->syntax_token_len) we = r->syntax_token_len;
+    memset(r->syntax_tokens + ws, 0, we - ws);
+    if (!syntax_c_tokens(b->identity, ws, we, r->syntax_tokens)) {
+        r->syntax_ready = false;
+        return;
+    }
+    r->syntax_win_start = ws;
+    r->syntax_win_end = we;
 }
 
 static bool syntax_word_match(const char *word, int len, SyntaxLanguage lang,
@@ -885,10 +926,7 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
 
     if (r->theme) {
         ForgeTheme *t = r->theme;
-        const char *mode_badge = r->macro_recording ? "  REC  " :
-                                 !r->modal_editing ? "  FORGE  " :
-                                 (r->insert_mode ? " INSERT " :
-                                  (r->visual_mode ? " VISUAL " : " NORMAL "));
+        const char *mode_badge = r->macro_recording ? "  REC  " : "  FORGE  ";
 
         /* ── Left: Mode badge ── */
         stream_bg(r, r->macro_recording ? t->error : t->statusbar_accent);
@@ -1062,10 +1100,7 @@ static void statusbar_widget_render(Widget *self, RenderState *r, Buffer *b) {
         stream_str(r, "\x1b[7m\x1b[1m");
 
         char left[256];
-        const char *mode_badge = r->macro_recording ? "REC" :
-                                 !r->modal_editing ? "FORGE" :
-                                 (r->insert_mode ? "INSERT" :
-                                  (r->visual_mode ? "VISUAL" : "NORMAL"));
+        const char *mode_badge = r->macro_recording ? "REC" : "FORGE";
         int ll = snprintf(left, sizeof(left), "  %s  │  %s", mode_badge,
                           r->status_msg[0] ? r->status_msg : "ready");
         stream_append(r, left, ll < (int)sizeof(left) - 1 ? ll : (int)sizeof(left) - 1);
@@ -1534,6 +1569,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                     highlight_line(line, llen, hl, &syntax_state, language);
                     if (tree_c_highlighting) {
                         size_t line_offset = buffer_line_to_offset(b, (size_t)logical);
+                        syntax_ensure_window(r, b, line_offset, line_offset + (size_t)llen);
                         for (int i = 0; i < llen && line_offset + (size_t)i < r->syntax_token_len; i++) {
                             uint8_t parsed = r->syntax_tokens[line_offset + (size_t)i];
                             if (parsed != SYNTAX_TOKEN_NORMAL)
@@ -1832,37 +1868,38 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
         }
     }
 
-    /* ── Render peer cursor ───────────────────────────────────*/
-    if (r->collab_active && r->collab_peer_cursor_known &&
-        r->collab_peer_cursor_line >= 0 &&
-        (size_t)r->collab_peer_cursor_line < buffer_line_count(b)) {
+    /* ── Render the other people's cursors ────────────────────*/
+    for (int pi = 0; r->collab_active && pi < r->collab_cursor_count; pi++) {
+    if (r->collab_cursors[pi].known &&
+        r->collab_cursors[pi].line >= 0 &&
+        (size_t)r->collab_cursors[pi].line < buffer_line_count(b)) {
         /* The peer's column is a byte offset into a line that may have
            changed since: clamp it and step back to a character start. */
-        char *pline = buffer_get_line(b, r->collab_peer_cursor_line);
+        char *pline = buffer_get_line(b, r->collab_cursors[pi].line);
         if (pline) {
             size_t plen = strlen(pline);
-            size_t pc = r->collab_peer_cursor_col < 0 ? 0 : (size_t)r->collab_peer_cursor_col;
+            size_t pc = r->collab_cursors[pi].col < 0 ? 0 : (size_t)r->collab_cursors[pi].col;
             if (pc > plen) pc = plen;
             while (pc > 0 && ((unsigned char)pline[pc] & 0xC0) == 0x80) pc--;
-            r->collab_peer_cursor_col = (int)pc;
+            r->collab_cursors[pi].col = (int)pc;
             free(pline);
         }
         int p_screen_row = 0, p_screen_col = 0;
-        if (render_pos_to_screen(r, b, r->collab_peer_cursor_line, r->collab_peer_cursor_col,
+        if (render_pos_to_screen(r, b, r->collab_cursors[pi].line, r->collab_cursors[pi].col,
                                  &p_screen_row, &p_screen_col)) {
             {
                 char glyph[5] = " ";
                 size_t glyph_len = 1;
-                char *line = buffer_get_line(b, r->collab_peer_cursor_line);
+                char *line = buffer_get_line(b, r->collab_cursors[pi].line);
                 if (line) {
                     size_t len = strlen(line);
-                    if (r->collab_peer_cursor_col >= 0 &&
-                        (size_t)r->collab_peer_cursor_col < len) {
+                    if (r->collab_cursors[pi].col >= 0 &&
+                        (size_t)r->collab_cursors[pi].col < len) {
                         uint32_t cp;
-                        size_t source_len = utf8_decode(line + r->collab_peer_cursor_col,
-                            len - (size_t)r->collab_peer_cursor_col, &cp);
+                        size_t source_len = utf8_decode(line + r->collab_cursors[pi].col,
+                            len - (size_t)r->collab_cursors[pi].col, &cp);
                         char replacement[4];
-                        const char *shown = visible_glyph(line + r->collab_peer_cursor_col,
+                        const char *shown = visible_glyph(line + r->collab_cursors[pi].col,
                             source_len, cp, replacement, &glyph_len);
                         if (glyph_len > sizeof(glyph) - 1) glyph_len = 1;
                         memcpy(glyph, shown, glyph_len);
@@ -1875,8 +1912,8 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
 
                 char cbuf[256];
                 int clen;
-                if (r->collab_peer_has_color) {
-                    const unsigned char *c = r->collab_peer_rgb;
+                if (r->collab_cursors[pi].has_color) {
+                    const unsigned char *c = r->collab_cursors[pi].rgb;
                     unsigned luma = (299u * c[0] + 587u * c[1] + 114u * c[2]) / 1000u;
                     unsigned fg = luma > 140 ? 0 : 255;
                     clen = snprintf(cbuf, sizeof(cbuf), "\x1b[%d;%dH\x1b[48;2;%u;%u;%um\x1b[38;2;%u;%u;%um",
@@ -1897,6 +1934,7 @@ void render_frame(RenderState *r, Buffer *b, UIRegistry *ui,
                 }
             }
         }
+    }
     }
 
     /* ── Render extra cursors ─────────────────────────────────*/

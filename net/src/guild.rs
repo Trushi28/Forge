@@ -54,6 +54,12 @@ pub struct GuildState {
     pub port: u16,
 }
 
+impl Default for GuildState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GuildState {
     pub fn new() -> Self {
         GuildState {

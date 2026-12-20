@@ -1,4 +1,5 @@
 #include "config.h"
+#include "input.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +20,7 @@ void config_default(ForgeConfig *cfg) {
     cfg->use_spaces        = true;
     cfg->show_line_numbers = true;
     cfg->mouse_enabled     = true;
-    cfg->modal_editing     = false;
+    cfg->modal_ignored     = false;
     cfg->scrolloff         = 8;
     strncpy(cfg->theme_name, "catppuccin", sizeof(cfg->theme_name) - 1);
 
@@ -59,6 +60,7 @@ void config_default(ForgeConfig *cfg) {
     cfg->trim_trailing_whitespace = false;
     cfg->final_newline = false;
     cfg->soft_wrap = false;
+    cfg->restore_session = true;
 
     cfg->gutter_widget_count = 3;
     strcpy(cfg->gutter_widgets[0], "line_numbers");
@@ -273,14 +275,59 @@ static void apply_slot_setting(ForgeConfig *cfg, const char *raw_name,
     }
 }
 
+/* [keys]  "Alt+M" = "Command Title"   ("none" frees a built-in key). */
+static void add_keybinding(ForgeConfig *cfg, const char *raw_key, const char *command) {
+    char name[64];
+    size_t n = 0;
+    const char *p = raw_key;
+    if (*p == '"') p++;
+    for (; *p && n + 1 < sizeof(name); p++) {
+        if (*p == '"' && !p[1]) break;
+        if (*p == '\\' && p[1]) p++;
+        name[n++] = *p;
+    }
+    name[n] = '\0';
+    char err[160];
+    int key = input_parse_key_name(name, err, sizeof(err));
+    if (!key) {
+        if (!cfg->load_warning[0])
+            snprintf(cfg->load_warning, sizeof(cfg->load_warning), "[keys] %s", err);
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < cfg->key_count; i++)
+        if (cfg->keys[i].key == key) slot = i;
+    if (slot < 0) {
+        if (cfg->key_count >= FORGE_MAX_KEYBINDS) {
+            if (!cfg->load_warning[0])
+                snprintf(cfg->load_warning, sizeof(cfg->load_warning),
+                         "[keys] at most %d bindings", FORGE_MAX_KEYBINDS);
+            return;
+        }
+        slot = cfg->key_count++;
+    }
+    cfg->keys[slot].key = key;
+    set_string(cfg->keys[slot].name, sizeof(cfg->keys[slot].name), name);
+    set_string(cfg->keys[slot].command, sizeof(cfg->keys[slot].command), command);
+}
+
 static void apply_setting(ForgeConfig *cfg, const char *section,
                            const char *key, char *val) {
     strip_quotes(val);
     trim(val);
 
+    if (strcmp(section, "keys") == 0) {
+        add_keybinding(cfg, key, val);
+        return;
+    }
+
     /* [ui] */
     if (strcmp(section, "ui") == 0) {
-        if (strcmp(key, "layout") == 0) {
+        if (strcmp(key, "panes") == 0) {
+            set_string(cfg->pane_layout, sizeof(cfg->pane_layout), val);
+        } else if (strcmp(key, "restore_session") == 0) {
+            cfg->restore_session = parse_bool(val);
+        } else if (strcmp(key, "layout") == 0) {
             SlotSpec tmp[LAYOUT_MAX_SLOTS];
             int n = layout_preset(val, tmp);
             if (n >= 0) {
@@ -307,8 +354,10 @@ static void apply_setting(ForgeConfig *cfg, const char *section,
             cfg->show_line_numbers = parse_bool(val);
         else if (strcmp(key, "mouse") == 0)
             cfg->mouse_enabled = parse_bool(val);
-        else if (strcmp(key, "modal") == 0)
-            cfg->modal_editing = parse_bool(val);
+        else if (strcmp(key, "modal") == 0) {
+            /* Vim-style modal editing was removed; key bindings are in [keys]. */
+            if (parse_bool(val)) cfg->modal_ignored = true;
+        }
         else if (strcmp(key, "scrolloff") == 0)
             cfg->scrolloff = atoi(val);
         else if (strcmp(key, "theme") == 0)
@@ -447,7 +496,14 @@ static void parse_config_line(ForgeConfig *cfg, char *section, size_t section_sz
 
     strip_inline_comment(line);
     /* Key = value */
-    char *eq = strchr(line, '=');
+    char *eq = NULL;
+    if (line[0] == '"') {            /* quoted key: "Alt+=" = "..." */
+        char *q = line + 1;
+        while (*q && *q != '"') q += (*q == '\\' && q[1]) ? 2 : 1;
+        if (*q == '"') eq = strchr(q, '=');
+    } else {
+        eq = strchr(line, '=');
+    }
     if (!eq) return;
 
     *eq = '\0';

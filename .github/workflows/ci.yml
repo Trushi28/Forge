@@ -17,7 +17,11 @@ jobs:
     - name: Install system deps
       run: |
         sudo apt-get update
-        sudo apt-get install -y build-essential libgit2-dev pkg-config
+        sudo apt-get install -y build-essential libgit2-dev pkg-config bubblewrap tmux
+        # Ubuntu 24.04 blocks unprivileged user namespaces by default; the
+        # plugin sandbox (and its tests) need them.
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        bwrap --unshare-all --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin true
 
     # ── Build C core (with git) ────────────────────────────────
     - name: Build core (with libgit2)
@@ -36,11 +40,18 @@ jobs:
         make -j$(nproc) WITH_GIT=1
 
     # ── Run C tests ────────────────────────────────────────────
+    # The sandbox tests print SKIP when Bubblewrap cannot start. A skipped
+    # security test is not a pass, so that fails the build here.
     - name: Run C core tests
-      run: make test WITH_GIT=1
+      run: |
+        make test WITH_GIT=1 | tee test.out
+        if grep -q "SKIP" test.out; then echo "a sandbox test was skipped"; exit 1; fi
 
     - name: Run sanitizer tests (buffer fuzz, IPC, LSP JSON, palette)
       run: make fuzz
+
+    - name: Startup benchmark (informational)
+      run: make bench || true
 
     - name: Run libgit2 integration test
       run: make gittest WITH_GIT=1
@@ -71,6 +82,22 @@ jobs:
     # ── Run Rust tests ─────────────────────────────────────────
     - name: Run Rust tests
       run: cd net && cargo test
+
+    - name: Clippy
+      run: cd net && cargo clippy --all-targets -- -D warnings
+
+    # ── Three real editors co-editing through three daemons ────
+    - name: Co-editing end-to-end (3 editors, 3 daemons)
+      timeout-minutes: 5
+      run: |
+        cd net && cargo build --release && cd ..
+        python3 tests/e2e_guild3.py
+
+    - name: Install into a staging directory
+      run: |
+        make install PREFIX=/usr DESTDIR=$PWD/stage
+        test -x stage/usr/bin/forge && test -x stage/usr/bin/forge-net
+        stage/usr/bin/forge --version
 
   # ── Build without libgit2 (minimal) ─────────────────────────
   build-minimal:

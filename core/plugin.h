@@ -23,6 +23,7 @@ int  plugin_run_command_sync(const char *command, const char *filepath,
 #define PLUGIN_WIDGET_LINE      160
 #define PLUGIN_WIDGET_MAX_LINES 40
 #define PLUGIN_PROTOCOL         3
+#include "pluginmgr.h"
 
 /* ── Editor context — exposes editor state to plugin API ───── */
 
@@ -81,6 +82,9 @@ typedef struct {
     char   read_buffer[PLUGIN_WORKER_MAX_LINE];
     size_t read_len;
     bool   running;
+    unsigned perms;            /* PLUGIN_PERM_* from its manifest; all for a loose worker */
+    bool   managed;            /* started from an installed, enabled manifest */
+    unsigned denied_notice;    /* permissions already reported to the user */
 } PluginWorker;
 
 /* ── Plugin host ────────────────────────────────────────────── */
@@ -113,6 +117,7 @@ typedef struct {
     /* Plugin search paths */
     char  search_paths[4][512];
     int   search_path_count;
+    long  state_stamp[4][2];   /* plugins.toml mtime (s, ns) at the last reconcile */
 } PluginHost;
 
 /* ── Plugin host lifecycle ──────────────────────────────────── */
@@ -125,6 +130,12 @@ int  plugin_host_load_dir(PluginHost *ph, const char *dir);
 int  plugin_workers_load_dir(PluginHost *ph, const char *dir);
 bool plugin_worker_sandbox_available(void);
 void plugin_workers_stop_all(PluginHost *ph);
+/* Make the running managed workers match plugins.toml for one plugin folder:
+   stop the ones no longer enabled, start the newly enabled ones. Cheap when
+   nothing changed (one stat). `slot` is the index of dir in search_paths.
+   Returns how many workers were started or stopped. Loose workers are left
+   alone. */
+int  plugin_workers_reconcile(PluginHost *ph, const char *dir, int slot);
 void plugin_workers_poll(PluginHost *ph);
 /* Call once per key the editor handles. Events carry the counter as "seq";
    an edit action that names an older seq is dropped, because the user has

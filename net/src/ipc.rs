@@ -4,7 +4,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, broadcast};
 
-use crate::collab::CollabManager;
+use crate::collab::{CollabManager, CollabSession};
 use crate::guild::GuildState;
 use crate::peer::{PeerMsg, PeerRuntime};
 use crate::transfer::FilePool;
@@ -39,6 +39,10 @@ pub enum IncomingMsg {
         text: String,
     },
 
+    /// Add another person to a session you host
+    #[serde(rename = "COLLAB_INVITE")]
+    CollabInvite { session_id: u64, peer: String },
+
     #[serde(rename = "COLLAB_ACCEPT")]
     CollabAccept { session_id: u64 },
 
@@ -47,6 +51,9 @@ pub enum IncomingMsg {
 
     #[serde(rename = "COLLAB_OP")]
     CollabOp { session_id: u64, op_json: String },
+    /// The editor applied our remote edits up to `seen` (and made no edit of its own)
+    #[serde(rename = "COLLAB_SEEN")]
+    CollabSeen { session_id: u64, seen: u64 },
 
     #[serde(rename = "FILE_SHARE")]
     FileShare { name: String, data_b64: String },
@@ -128,8 +135,28 @@ pub enum OutgoingMsg {
         session_id: u64,
         from: String,
         file: String,
-        initial_text: String,
     },
+
+    /// A session you asked for exists (its first invitation is on its way)
+    #[serde(rename = "COLLAB_STARTED")]
+    CollabStarted { session_id: u64, peer: String },
+
+    /// A member's copy of the document has arrived (sent after you accept)
+    #[serde(rename = "COLLAB_JOINED")]
+    CollabJoined {
+        session_id: u64,
+        host: String,
+        file: String,
+        text: String,
+    },
+
+    /// Everyone in the session, host first
+    #[serde(rename = "COLLAB_ROSTER")]
+    CollabRoster { session_id: u64, members: Vec<String> },
+
+    /// Someone left a session you host; it carries on
+    #[serde(rename = "COLLAB_MEMBER_LEFT")]
+    CollabMemberLeft { session_id: u64, peer: String, reason: String },
 
     #[serde(rename = "COLLAB_ACCEPTED")]
     CollabAccepted { session_id: u64, peer: String },
@@ -139,6 +166,10 @@ pub enum OutgoingMsg {
 
     #[serde(rename = "CRDT_REMOTE")]
     CrdtRemote { session_id: u64, op_json: String },
+    /// Your edit number `ack` was dealt with. Remote edits you held back with an
+    /// id of `from_id` or more are replaced by the CRDT_REMOTE messages that follow.
+    #[serde(rename = "COLLAB_ACK")]
+    CollabAck { session_id: u64, ack: u64, from_id: u64 },
 
     #[serde(rename = "FILE_RECEIVED")]
     FileReceived {
@@ -261,32 +292,15 @@ pub async fn handle_connection(
     result
 }
 
-/// Close sessions and tell their peers (best effort).
+/// End the sessions this editor owned and tell everyone (best effort).
 async fn end_sessions(
     ids: &std::collections::HashSet<u64>,
-    guild_state: &Arc<Mutex<GuildState>>,
-    collab_mgr: &Arc<Mutex<CollabManager>>,
+    _guild_state: &Arc<Mutex<GuildState>>,
+    _collab_mgr: &Arc<Mutex<CollabManager>>,
     peer_runtime: &PeerRuntime,
 ) {
-    if ids.is_empty() {
-        return;
-    }
-    let my_handle = guild_state.lock().await.my_handle.clone();
-    let open: Vec<(u64, String)> = {
-        let mut cm = collab_mgr.lock().await;
-        let open: Vec<(u64, String)> =
-            cm.open_sessions().into_iter().filter(|(id, _)| ids.contains(id)).collect();
-        for (id, _) in &open {
-            cm.close_session(*id);
-        }
-        cm.cleanup();
-        open
-    };
-    for (session_id, peer) in open {
-        let msg = PeerMsg::CollabEnd { session_id, from: my_handle.clone() };
-        if let Err(e) = peer_runtime.send_to_handle(&peer, msg).await {
-            eprintln!("forge-net: could not tell {peer} the session ended: {e}");
-        }
+    for id in ids {
+        peer_runtime.run_session(*id, |s, _| s.end_local()).await;
     }
 }
 
@@ -449,79 +463,72 @@ async fn connection_loop(
             }
 
             IncomingMsg::CollabStart { peer, file, text } => {
-                let gs = guild_state.lock().await;
-                if let Some(peer_info) = gs.find_peer(&peer) {
-                    let my_handle = gs.my_handle.clone();
-                    let session_id = collab_mgr
-                        .lock()
-                        .await
-                        .create_session(&file, peer_info, &text);
-                    drop(gs);
-                    eprintln!(
-                        "forge-net: started collab session {} with {} on {}",
-                        session_id, peer, file
-                    );
-                    owned.insert(session_id);
-                    let sent = peer_runtime
-                        .send_to_handle(
-                            &peer,
-                            PeerMsg::CollabRequest {
-                                session_id,
-                                from: my_handle,
-                                file,
-                                initial_text: text,
-                            },
-                        )
-                        .await;
-                    if let Err(e) = sent {
-                        {
-                            let mut cm = collab_mgr.lock().await;
-                            cm.close_session(session_id);
-                            cm.cleanup();
-                        }
+                if text.len() > 700 * 1024 {
+                    let message = "that buffer is too large to co-edit (700 KB limit)".to_string();
+                    write_message(&mut writer, &OutgoingMsg::Error { message }).await?;
+                    continue;
+                }
+                let my_handle = guild_state.lock().await.my_handle.clone();
+                let session_id = {
+                    let mut cm = collab_mgr.lock().await;
+                    let id = cm.new_id();
+                    cm.insert(CollabSession::new_host(id, &file, &my_handle, &text));
+                    id
+                };
+                owned.insert(session_id);
+                match invite_member(&guild_state, &collab_mgr, &peer_runtime, session_id, &peer).await {
+                    Ok(()) => {
+                        eprintln!("forge-net: started collab session {session_id} with {peer} on {file}");
+                        let resp = OutgoingMsg::CollabStarted { session_id, peer };
+                        write_message(&mut writer, &resp).await?;
+                    }
+                    Err(reason) => {
+                        collab_mgr.lock().await.remove(session_id);
                         owned.remove(&session_id);
-                        let reason = format!("could not reach {peer}: {e}");
+                        // session_id 0 would mean "no session was created"
                         let resp = OutgoingMsg::CollabEnded { session_id, peer, reason };
                         write_message(&mut writer, &resp).await?;
                     }
-                } else {
-                    drop(gs);
-                    // session_id 0: no session was created
-                    let reason = format!("peer '{peer}' not found");
-                    let resp = OutgoingMsg::CollabEnded { session_id: 0, peer, reason };
-                    write_message(&mut writer, &resp).await?;
+                }
+            }
+
+            IncomingMsg::CollabInvite { session_id, peer } => {
+                if !owned.contains(&session_id) {
+                    let message = "you are not hosting that session".to_string();
+                    write_message(&mut writer, &OutgoingMsg::Error { message }).await?;
+                    continue;
+                }
+                if let Err(reason) =
+                    invite_member(&guild_state, &collab_mgr, &peer_runtime, session_id, &peer).await
+                {
+                    let message = format!("could not invite {peer}: {reason}");
+                    write_message(&mut writer, &OutgoingMsg::Error { message }).await?;
                 }
             }
 
             IncomingMsg::CollabAccept { session_id } => {
-                // Take guild_state before collab_mgr everywhere (consistent lock order,
-                // and never hold a guild_state guard across send_to_handle()).
+                // A member accepts: only the host can answer with the document.
                 let my_handle = guild_state.lock().await.my_handle.clone();
-                let peer = {
+                let host = {
                     let mut cm = collab_mgr.lock().await;
-                    cm.get_session(session_id).map(|session| {
-                        session.accept();
-                        session.peer_handle.clone()
-                    })
+                    cm.get(session_id)
+                        .filter(|s| !s.is_host() && !s.is_closed() && !s.is_live())
+                        .map(|s| s.host_handle.clone())
                 };
-                if let Some(peer) = peer {
+                if let Some(host) = host {
                     owned.insert(session_id);
                     let sent = peer_runtime
-                        .send_to_handle(&peer, PeerMsg::CollabAccept { session_id, from: my_handle })
+                        .send_to_handle(&host, PeerMsg::CollabAccept { session_id, from: my_handle })
                         .await;
                     match sent {
-                        Ok(()) => {
-                            let resp = OutgoingMsg::CollabAccepted { session_id, peer };
-                            write_message(&mut writer, &resp).await?;
-                            eprintln!("forge-net: collab session {} accepted", session_id);
-                        }
+                        Ok(()) => eprintln!("forge-net: collab session {session_id} accepted; waiting for the document"),
                         Err(e) => {
-                            collab_mgr.lock().await.close_session(session_id);
+                            collab_mgr.lock().await.remove(session_id);
                             owned.remove(&session_id);
                             let resp = OutgoingMsg::CollabEnded {
                                 session_id,
-                                peer: peer.clone(),
-                                reason: format!("could not reach {peer}: {e}"),
+                                peer: host.clone(),
+                                reason: format!("could not reach {host}: {e}"),
                             };
                             write_message(&mut writer, &resp).await?;
                         }
@@ -533,142 +540,96 @@ async fn connection_loop(
             }
 
             IncomingMsg::CollabDecline { session_id } => {
-                let peer = {
+                let host = {
                     let mut cm = collab_mgr.lock().await;
-                    cm.get_session(session_id).map(|session| {
-                        session.close();
-                        session.peer_handle.clone()
-                    })
+                    let host = cm
+                        .get(session_id)
+                        .filter(|s| !s.is_host() && !s.is_live())
+                        .map(|s| s.host_handle.clone());
+                    if host.is_some() {
+                        cm.remove(session_id);
+                    }
+                    host
                 };
-                if let Some(peer) = peer {
+                if let Some(host) = host {
                     // The requester used to wait forever: tell them.
                     let my_handle = guild_state.lock().await.my_handle.clone();
                     if let Err(e) = peer_runtime
-                        .send_to_handle(&peer, PeerMsg::CollabDecline { session_id, from: my_handle })
+                        .send_to_handle(&host, PeerMsg::CollabDecline { session_id, from: my_handle })
                         .await
                     {
-                        eprintln!("forge-net: could not tell {peer} about the decline: {e}");
+                        eprintln!("forge-net: could not tell {host} about the decline: {e}");
                     }
-                    let resp = OutgoingMsg::CollabDeclined { session_id, peer };
+                    let resp = OutgoingMsg::CollabDeclined { session_id, peer: host };
                     write_message(&mut writer, &resp).await?;
-                    eprintln!("forge-net: collab session {} declined", session_id);
+                    eprintln!("forge-net: collab session {session_id} declined");
                 }
             }
 
             IncomingMsg::CollabEnd { session_id } => {
-                let peer = {
-                    let mut cm = collab_mgr.lock().await;
-                    let peer = cm.get_session(session_id).map(|s| s.peer_handle.clone());
-                    cm.close_session(session_id);
-                    cm.cleanup();
-                    peer
-                };
                 owned.remove(&session_id);
-                if let Some(peer) = peer {
-                    let my_handle = guild_state.lock().await.my_handle.clone();
-                    if let Err(e) = peer_runtime
-                        .send_to_handle(&peer, PeerMsg::CollabEnd { session_id, from: my_handle })
-                        .await
-                    {
-                        eprintln!("forge-net: could not tell {peer} the session ended: {e}");
-                    }
-                    let resp = OutgoingMsg::CollabEnded {
-                        session_id,
-                        peer,
-                        reason: "you ended the session".into(),
-                    };
-                    write_message(&mut writer, &resp).await?;
-                }
+                peer_runtime.run_session(session_id, |s, _| s.end_local()).await;
             }
 
             IncomingMsg::CursorSend { session_id, line, col, color } => {
-                let peer = collab_mgr
-                    .lock()
-                    .await
-                    .get_session(session_id)
-                    .filter(|s| s.is_active())
-                    .map(|s| s.peer_handle.clone());
-                if let Some(peer) = peer {
-                    let (my_handle, profile_color) = {
-                        let gs = guild_state.lock().await;
-                        (gs.my_handle.clone(), gs.my_color.clone())
-                    };
+                let audience = {
+                    let mut cm = collab_mgr.lock().await;
+                    cm.get(session_id).filter(|s| s.is_live()).map(|s| s.audience())
+                };
+                if let Some(audience) = audience {
+                    let profile_color = guild_state.lock().await.my_color.clone();
                     // The profile color is who you are to peers; the editor's
                     // own setting is only a fallback.
                     let color = crate::peer::color_hex(&profile_color)
                         .or_else(|| crate::peer::color_hex(&color))
                         .unwrap_or_default();
-                    let msg = PeerMsg::Cursor { session_id, from: my_handle, line, col, color };
-                    // Cursor updates are best effort; never block the editor on them.
-                    let runtime = peer_runtime.clone();
-                    tokio::spawn(async move {
-                        let _ = runtime.send_to_handle(&peer, msg).await;
-                    });
+                    for to in audience {
+                        // `from` is filled in with our handle when it is sent
+                        let msg = PeerMsg::Cursor {
+                            session_id,
+                            from: String::new(),
+                            line,
+                            col,
+                            color: color.clone(),
+                            origin: String::new(),
+                        };
+                        peer_runtime.spawn_cursor(to, msg);
+                    }
                 }
             }
 
-            IncomingMsg::CollabOp {
-                session_id,
-                op_json,
-            } => {
-                let my_handle = guild_state.lock().await.my_handle.clone();
-
+            IncomingMsg::CollabOp { session_id, op_json } => {
                 // A local edit: {"pos":byte offset,"is_insert":bool,"text":"..."}
                 #[derive(serde::Deserialize)]
                 struct SimpleEdit {
                     pos: usize,
                     is_insert: bool,
                     text: String,
+                    /// the last remote edit the editor had applied when it made this one
+                    #[serde(default = "everything")]
+                    seen: u64,
                 }
+                fn everything() -> u64 {
+                    u64::MAX
+                }
+                match serde_json::from_str::<SimpleEdit>(&op_json) {
+                    Ok(edit) => {
+                        let known = peer_runtime
+                            .run_session(session_id, |s, _| s.local_edit(edit.pos, edit.is_insert, &edit.text, edit.seen))
+                            .await;
+                        if !known {
+                            let message = "that co-editing session has ended".to_string();
+                            write_message(&mut writer, &OutgoingMsg::Error { message }).await?;
+                        }
+                    }
+                    Err(e) => eprintln!("forge-net: unreadable collab edit: {e}"),
+                }
+            }
 
-                let prepared = {
-                    let mut cm = collab_mgr.lock().await;
-                    match cm.get_session(session_id).filter(|s| s.is_active()) {
-                        None => None,
-                        Some(session) => {
-                            let peer = session.peer_handle.clone();
-                            let ops: Vec<String> = match serde_json::from_str::<SimpleEdit>(&op_json) {
-                                Ok(edit) => session
-                                    .local_edit(edit.pos, edit.is_insert, &edit.text)
-                                    .iter()
-                                    .filter_map(|op| serde_json::to_string(op).ok())
-                                    .collect(),
-                                Err(_) => match serde_json::from_str(&op_json) {
-                                    // Legacy: a raw CrdtOp
-                                    Ok(op) => {
-                                        session.apply_remote(&op);
-                                        vec![op_json.clone()]
-                                    }
-                                    Err(e) => {
-                                        eprintln!("forge-net: unreadable collab op: {e}");
-                                        Vec::new()
-                                    }
-                                },
-                            };
-                            Some((peer, ops))
-                        }
-                    }
-                };
-                if let Some((peer, ops)) = prepared {
-                    for serialized in ops {
-                        let msg = PeerMsg::CollabOp {
-                            session_id,
-                            from: my_handle.clone(),
-                            op_json: serialized,
-                        };
-                        if let Err(e) = peer_runtime.send_to_handle(&peer, msg).await {
-                            // The peer's copy is now behind; say so once and stop.
-                            write_message(
-                                &mut writer,
-                                &OutgoingMsg::Error {
-                                    message: format!("edit not delivered to {peer}: {e}"),
-                                },
-                            )
-                            .await?;
-                            break;
-                        }
-                    }
-                }
+            IncomingMsg::CollabSeen { session_id, seen } => {
+                peer_runtime
+                    .run_session(session_id, |s, _| s.editor_seen(seen))
+                    .await;
             }
 
             IncomingMsg::FileShare { name, data_b64 } => {
@@ -818,4 +779,43 @@ async fn connection_loop(
             }
         }
     }
+}
+
+/// Invite `peer` to a session this daemon hosts and send the invitation.
+/// Err(reason) means nobody was invited.
+async fn invite_member(
+    guild_state: &Arc<Mutex<GuildState>>,
+    collab_mgr: &Arc<Mutex<CollabManager>>,
+    peer_runtime: &PeerRuntime,
+    session_id: u64,
+    peer: &str,
+) -> Result<(), String> {
+    let (my_handle, addr) = {
+        let gs = guild_state.lock().await;
+        let Some(info) = gs.find_peer(peer) else {
+            return Err(format!("peer '{peer}' not found"));
+        };
+        (gs.my_handle.clone(), info.addr.clone())
+    };
+    let (agent, file) = {
+        let mut cm = collab_mgr.lock().await;
+        let Some(session) = cm.get(session_id) else {
+            return Err("that session has ended".into());
+        };
+        let agent = session.invite(peer, &addr)?;
+        (agent, session.file.clone())
+    };
+    let sent = peer_runtime
+        .send_to_handle(peer, PeerMsg::CollabRequest { session_id, from: my_handle, file, agent })
+        .await;
+    if let Err(e) = sent {
+        let peer = peer.to_string();
+        // Take them back out; an Ended event follows if nobody is left.
+        let mut cm = collab_mgr.lock().await;
+        if let Some(s) = cm.get(session_id) {
+            let _ = s.invite_failed(&peer, "unreachable");
+        }
+        return Err(format!("could not reach {peer}: {e}"));
+    }
+    Ok(())
 }

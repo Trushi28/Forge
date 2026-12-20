@@ -27,6 +27,12 @@ pub struct FilePool {
     pub files: HashMap<String, SharedFile>,
 }
 
+impl Default for FilePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FilePool {
     pub fn new() -> Self {
         FilePool {
@@ -52,6 +58,7 @@ impl FilePool {
 /// Message format for file transfer protocol
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
+#[allow(clippy::enum_variant_names)] // names mirror the wire format
 enum TransferMsg {
     #[serde(rename = "FILE_OFFER")]
     FileOffer {
@@ -147,24 +154,24 @@ pub async fn listen_for_transfers(
                 return;
             }
 
-            if let Ok(msg) = serde_json::from_slice::<TransferMsg>(&data_buf) {
-                if let TransferMsg::FileData { name, data_b64 } = msg {
-                    let data = base64_decode(&data_b64);
-                    let file = SharedFile {
-                        name: name.clone(),
-                        from: addr.to_string(),
-                        size: data.len(),
-                        timestamp: SystemTime::now()
-                            .duration_since(SystemTime::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0),
-                        data,
-                    };
+            if let Ok(TransferMsg::FileData { name, data_b64 }) =
+                serde_json::from_slice::<TransferMsg>(&data_buf)
+            {
+                let data = base64_decode(&data_b64);
+                let file = SharedFile {
+                    name: name.clone(),
+                    from: addr.to_string(),
+                    size: data.len(),
+                    timestamp: SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    data,
+                };
 
-                    let mut pool = pool.lock().await;
-                    pool.add_file(file);
-                    eprintln!("forge-net: received file: {}", name);
-                }
+                let mut pool = pool.lock().await;
+                pool.add_file(file);
+                eprintln!("forge-net: received file: {}", name);
             }
         });
     }
