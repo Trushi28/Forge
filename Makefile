@@ -8,6 +8,38 @@ TARGET  = forge
 PREFIX  ?= /usr/local
 DESTDIR ?=
 
+# ── Windows (MinGW-w64: MSYS2's MINGW64/UCRT64 shells, or a cross compiler
+#    such as `make CC=x86_64-w64-mingw32-gcc`) ──────────────────────────
+# core/win/ supplies the POSIX pieces Forge uses; the win_*.c files hold the
+# console, process and named-pipe code. On a cross build the host's
+# pkg-config would describe Linux libraries, so the optional ones are off
+# unless you set WITH_GIT=1 etc. with a Windows pkg-config.
+TARGET_MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
+ifneq ($(findstring mingw,$(TARGET_MACHINE)),)
+  WINDOWS = 1
+  TARGET = forge.exe
+  EXE = .exe
+  # Objects of their own, so a Linux build in build/ never leaks into the link.
+  BUILDDIR = build-windows
+  CFLAGS += -Icore/win/include -include core/win/posix.h -D_WIN32_WINNT=0x0A00 \
+            -Wno-unknown-pragmas
+  WIN_SRCS = $(SRCDIR)/win_posix.c $(SRCDIR)/win_console.c
+  # -static: one self-contained forge.exe. --stack: 8 MiB like Linux (the
+  # default 1 MiB is too small for some of the editor's larger locals).
+  WIN_LIBS = -lws2_32 -ladvapi32 -luser32 -static -Wl,--stack,8388608
+  DL_LIBS =
+  EXPORT_LDFLAGS =
+  ifneq ($(shell uname -s),$(filter MINGW% MSYS%,$(shell uname -s)))
+    WITH_GIT ?= 0
+    WITH_UTF8PROC ?= 0
+    WITH_TREE_SITTER ?= 0
+    # `make test` runs the Windows test binary through Wine when cross-building.
+    TEST_RUNNER ?= wine
+  endif
+else
+  DL_LIBS = -ldl
+endif
+
 # ── macOS ─────────────────────────────────────────────────────
 # Xcode's command line tools provide cc/make; Homebrew provides pkg-config,
 # libgit2, utf8proc and tree-sitter (`brew install pkg-config libgit2
@@ -103,7 +135,8 @@ SRCS = $(SRCDIR)/arena.c      \
        $(SRCDIR)/lspedit.c    \
        $(SRCDIR)/setup.c      \
        $(SRCDIR)/registry.c   \
-       $(SRCDIR)/main.c
+       $(SRCDIR)/main.c \
+       $(WIN_SRCS)
 
 OBJS = $(patsubst $(SRCDIR)/%.c,$(BUILDDIR)/%.o,$(SRCS))
 
@@ -125,7 +158,7 @@ $(BUILDDIR):
 EXPORT_LDFLAGS ?= -rdynamic
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl $(EXPORT_LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $^ $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) $(DL_LIBS) $(WIN_LIBS) $(EXPORT_LDFLAGS)
 
 # Rebuild every object when the compiler flags change (e.g. libgit2 toggled).
 # Without this, `make` after installing libgit2 said "Nothing to be done" and
@@ -184,11 +217,11 @@ uninstall:
 
 # ── Test suite ────────────────────────────────────────────────
 test: $(BUILDDIR) $(TEST_OBJS)
-	$(CC) $(CFLAGS) -o $(BUILDDIR)/test_forge $(TESTDIR)/test_main.c $(TEST_OBJS) $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl $(EXPORT_LDFLAGS)
+	$(CC) $(CFLAGS) -o $(BUILDDIR)/test_forge$(EXE) $(TESTDIR)/test_main.c $(TEST_OBJS) $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) $(DL_LIBS) $(WIN_LIBS) $(EXPORT_LDFLAGS)
 	@echo "════════════════════════════════════════════════"
 	@echo "  Running Forge C core tests"
 	@echo "════════════════════════════════════════════════"
-	@$(BUILDDIR)/test_forge
+	@$(TEST_RUNNER) $(BUILDDIR)/test_forge$(EXE)
 
 # The same tests with the non-Linux code paths (no inotify, pipe2,
 # /proc/self, MSG_NOSIGNAL or SOCK_CLOEXEC), so they are checked on Linux too.
@@ -212,7 +245,7 @@ fuzz: $(BUILDDIR)
 	$(BUILDDIR)/palette_test
 	$(CC) $(SAN) $(filter -D% -I%,$(CFLAGS)) -o $(BUILDDIR)/test_forge_san \
 	    $(TESTDIR)/test_main.c $(filter-out $(EDITOR_ONLY),$(SRCS)) \
-	    $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl $(EXPORT_LDFLAGS)
+	    $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) $(DL_LIBS) $(WIN_LIBS) $(EXPORT_LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=$(LEAK_CHECK) $(BUILDDIR)/test_forge_san
 	$(CC) $(SAN) $(filter -D% -I%,$(CFLAGS)) -o $(BUILDDIR)/syntax_inc_test \
 	    $(TESTDIR)/test_syntax_incremental.c $(SRCDIR)/syntax.c $(TREE_SITTER_LDFLAGS)

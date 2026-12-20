@@ -1,4 +1,5 @@
 #include "session.h"
+#include "compat.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -8,7 +9,7 @@
 #include <unistd.h>
 
 bool session_path_inside(const char *root, const char *path) {
-    if (!root || !path || root[0] != '/' || path[0] != '/') return false;
+    if (!root || !path || !forge_path_is_abs(root) || !forge_path_is_abs(path)) return false;
     size_t rl = strlen(root);
     while (rl > 1 && root[rl - 1] == '/') rl--;
     if (strstr(path, "/../") || strstr(path, "/./")) return false;
@@ -28,7 +29,7 @@ bool session_path_storable(const char *p) {
 static bool state_dir(char *out, size_t cap) {
     const char *xdg = getenv("XDG_STATE_HOME");
     int n;
-    if (xdg && xdg[0] == '/') n = snprintf(out, cap, "%s/forge/sessions", xdg);
+    if (xdg && forge_path_is_abs(xdg)) n = snprintf(out, cap, "%s/forge/sessions", xdg);
     else {
         const char *home = getenv("HOME");
         if (!home || !*home) return false;

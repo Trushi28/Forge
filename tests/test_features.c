@@ -225,7 +225,11 @@ static void test_recovery_swap_roundtrip(void) {
     CHECK(swap_path_for(file, path, sizeof(path)), "swap path");
     CHECK(strstr(path, "%home%someone%project%src%a%%b.c.swp") != NULL, path);
     struct stat sb;
+#ifndef _WIN32   /* no Unix permission bits on Windows */
     CHECK(stat(path, &sb) == 0 && (sb.st_mode & 0777) == 0600, "swap is private");
+#else
+    (void)sb;
+#endif
     size_t len = 0;
     char *back = swap_read(file, &len);
     ASSERT_NOT_NULL(back);
@@ -243,9 +247,7 @@ static void test_recovery_swap_roundtrip(void) {
     swap_remove(file);
     CHECK(!swap_exists(file), "swap removed");
     recovery_set_dir(NULL);
-    char cmd[300];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    (void)system(cmd);
+    (void)rm_tree(dir);
 }
 
 static void test_recovery_diff_summary_and_stamps(void) {
@@ -285,7 +287,9 @@ static void test_buffer_save_new_file_honours_umask(void) {
     umask(old);
     struct stat sb;
     CHECK(stat(path, &sb) == 0, "saved");
+#ifndef _WIN32
     ASSERT_EQ_INT(sb.st_mode & 0777, 0644);
+#endif
     buffer_free(b);
     unlink(path);
     rmdir(dir);
@@ -354,6 +358,18 @@ static void test_plugin_sync_command(void) {
     CHECK(fd >= 0, "mkstemp");
     close(fd);
     write_temp_file(path, "b\na\n");
+#ifdef _WIN32
+    /* cmd.exe: $FILE becomes "path", the redirect replaces the file. */
+    ASSERT_EQ_INT(plugin_run_command_sync("echo a>$FILE", path, 5000, err, sizeof(err)), 0);
+    FILE *f = fopen(path, "r");
+    char buf[16] = {0};
+    CHECK(f && fread(buf, 1, sizeof(buf) - 1, f) > 0, "read back");
+    fclose(f);
+    ASSERT_EQ_STR(buf, "a\r\n");
+    ASSERT_EQ_INT(plugin_run_command_sync("echo boom 1>&2 & exit 3", path, 5000, err, sizeof(err)), 3);
+    CHECK(strstr(err, "boom") != NULL, "stderr captured");
+    ASSERT_EQ_INT(plugin_run_command_sync("ping -n 6 127.0.0.1 >NUL", path, 100, err, sizeof(err)), -2);
+#else
     ASSERT_EQ_INT(plugin_run_command_sync("sort -o $FILE $FILE", path, 5000, err, sizeof(err)), 0);
     FILE *f = fopen(path, "r");
     char buf[16] = {0};
@@ -363,6 +379,7 @@ static void test_plugin_sync_command(void) {
     ASSERT_EQ_INT(plugin_run_command_sync("echo boom >&2; exit 3", path, 5000, err, sizeof(err)), 3);
     CHECK(strstr(err, "boom") != NULL, "stderr captured");
     ASSERT_EQ_INT(plugin_run_command_sync("sleep 5", path, 100, err, sizeof(err)), -2);
+#endif
     unlink(path);
 }
 
@@ -471,6 +488,14 @@ static void test_textops_find_and_replace(void) {
     /* whole word: "food" and "éfoo" (é is a letter) do not count */
     ASSERT_EQ_INT(textops_find_all(s, strlen(s), "foo", TEXTOPS_WORD, m, 8, err, sizeof(err)), 2);
     ASSERT_EQ_INT(textops_find_all(s, strlen(s), "", 0, m, 8, err, sizeof(err)), 0);
+#ifdef _WIN32
+    /* No POSIX regex on Windows yet: regex mode says so. */
+    ASSERT_EQ_INT(textops_find_all(s, strlen(s), "fo+d?", TEXTOPS_REGEX, m, 8, err, sizeof(err)), -1);
+    CHECK(strstr(err, "not available") != NULL, "regex mode explains itself");
+    size_t n = 0;
+    long count = 0;
+    char *r;
+#else
     ASSERT_EQ_INT(textops_find_all(s, strlen(s), "fo+d?", TEXTOPS_REGEX, m, 8, err, sizeof(err)), 4);
     ASSERT_EQ_INT(textops_find_all(s, strlen(s), "(", TEXTOPS_REGEX, m, 8, err, sizeof(err)), -1);
     CHECK(err[0] != '\0', "regex error message");
@@ -484,6 +509,7 @@ static void test_textops_find_and_replace(void) {
     ASSERT_EQ_STR(r, "1:x, 22:y");
     ASSERT_EQ_INT(count, 2);
     free(r);
+#endif
     r = textops_replace_all("café cafe", 10, "café", "tea", TEXTOPS_CASE, &n, &count, err, sizeof(err));
     ASSERT_EQ_STR(r, "tea cafe");
     free(r);
@@ -589,6 +615,13 @@ static void test_loclist_parse_and_navigation(void) {
     fclose(fp);
     char err[256];
     int n = loclist_search(&ll, dir, "needle", false, true, 5000, err, sizeof(err));
+    if (n < 0 && strstr(err, "neither rg nor grep")) {
+        puts("SKIP — neither rg nor grep is installed");
+        tests_skipped++;
+        unlink(f);
+        rmdir(dir);
+        return;
+    }
     ASSERT_EQ_INT(n, 2);
     ASSERT_EQ_STR(ll.items[0].path, "one.txt");
     ASSERT_EQ_INT(ll.items[1].line, 3);
@@ -837,9 +870,7 @@ static void test_explorer_tree(void) {
         else CHECK(strcmp(ex.rows[i]->name, ".git") != 0, ".git stays hidden");
     CHECK(saw_hidden, "dotfiles shown");
     explorer_free(&ex);
-    char cmd[600];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
-    CHECK(system(cmd) == 0, "cleanup");
+    CHECK(rm_tree(root) == 0, "cleanup");
 }
 
 /* ── ForgeScript language additions ─────────────────────────── */
@@ -1180,9 +1211,7 @@ static void test_plugin_manifest_enforced(void) {
 
     plugin_host_free(&host);
     plugin_set_editor_context(NULL);
-    char cmd[900];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
-    (void)system(cmd);
+    (void)rm_tree(dir);
     if (old_copy) { setenv("XDG_CONFIG_HOME", old_copy, 1); free(old_copy); }
     else unsetenv("XDG_CONFIG_HOME");
 }
@@ -1434,6 +1463,11 @@ static FILE *popen2(const char *exe, FILE **to_child, pid_t *pid) {
 }
 
 static void test_example_worker_doc_stats(void) {
+#ifdef _WIN32
+    puts("SKIP — worker plugins do not run on Windows (no Bubblewrap)");
+    tests_skipped++;
+    return;
+#endif
     char dir[] = "/tmp/forge-docstats-XXXXXX";
     ASSERT_NOT_NULL(mkdtemp(dir));
     char exe[256];
@@ -1497,6 +1531,11 @@ static void native_status(const char *owner, const char *text) {
 }
 
 static void test_example_native_panel(void) {
+#ifdef _WIN32
+    puts("SKIP — native .so plugins are not supported on Windows");
+    tests_skipped++;
+    return;
+#endif
     char so[] = "/tmp/forge-native-XXXXXX.so";
     int fd = mkstemps(so, 3);
     CHECK(fd >= 0, "temp file");

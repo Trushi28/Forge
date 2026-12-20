@@ -1,7 +1,20 @@
 #include "textops.h"
 #include "utf8.h"
 #include <ctype.h>
-#include <regex.h>
+/* Regex search needs POSIX regex with REG_STARTEND (glibc, macOS, the BSDs,
+   MSYS2's libsystre). Without it, regex mode says so instead of searching. */
+#if defined(__has_include)
+#  if __has_include(<regex.h>)
+#    include <regex.h>
+#  endif
+#else
+#  include <regex.h>
+#endif
+#if defined(REG_EXTENDED) && defined(REG_STARTEND) && !defined(_WIN32)
+#  define TEXTOPS_HAVE_REGEX 1
+#else
+typedef long regoff_t;
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -418,6 +431,10 @@ long textops_find_all(const char *text, size_t len, const char *query,
     if (!query || !query[0] || !text) return 0;
     long count = 0;
     if (flags & TEXTOPS_REGEX) {
+#ifndef TEXTOPS_HAVE_REGEX
+        if (err && err_cap) snprintf(err, err_cap, "regex search is not available in this build");
+        return -1;
+#else
         regex_t re;
         int cflags = REG_EXTENDED | REG_NEWLINE;
         if (!(flags & TEXTOPS_CASE)) cflags |= REG_ICASE;
@@ -449,6 +466,7 @@ long textops_find_all(const char *text, size_t len, const char *query,
         }
         regfree(&re);
         return count;
+#endif
     }
     size_t ql = strlen(query);
     if (ql > len) return 0;
@@ -475,6 +493,13 @@ char *textops_expand_replacement(const char *text, size_t len, TextMatch m,
         sb_put(&b, replacement, strlen(replacement));
         return sb_done(&b, out_len);
     }
+#ifndef TEXTOPS_HAVE_REGEX
+    (void)query; (void)m;
+    struct { long rm_so, rm_eo; } g[10];
+    bool ok = false;
+    if (ok) {
+        (void)g;
+#else
     regex_t re;
     int cflags = REG_EXTENDED | REG_NEWLINE;
     if (!(flags & TEXTOPS_CASE)) cflags |= REG_ICASE;
@@ -485,6 +510,7 @@ char *textops_expand_replacement(const char *text, size_t len, TextMatch m,
         g[0].rm_eo = (regoff_t)(m.start + m.len);
         ok = regexec(&re, text, 10, g, REG_STARTEND) == 0;
         regfree(&re);
+#endif
     }
     for (const char *r = replacement; *r; r++) {
         int grp = -1;

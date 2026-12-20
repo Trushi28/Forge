@@ -3,6 +3,9 @@
 #endif
 #include "loclist.h"
 #include "compat.h"
+#ifdef _WIN32
+#include "win_proc.h"
+#endif
 #include "input.h"
 #include "utf8.h"
 #include <errno.h>
@@ -120,10 +123,15 @@ static bool have_program(const char *name) {
     char *dup = strdup(path);
     if (!dup) return false;
     bool found = false;
-    for (char *save = NULL, *dir = strtok_r(dup, ":", &save); dir && !found;
-         dir = strtok_r(NULL, ":", &save)) {
+#ifdef _WIN32
+    const char *sep = ";", *ext = ".exe";
+#else
+    const char *sep = ":", *ext = "";
+#endif
+    for (char *save = NULL, *dir = strtok_r(dup, sep, &save); dir && !found;
+         dir = strtok_r(NULL, sep, &save)) {
         char full[1024];
-        snprintf(full, sizeof(full), "%s/%s", dir, name);
+        snprintf(full, sizeof(full), "%s/%s%s", dir, name, ext);
         found = access(full, X_OK) == 0;
     }
     free(dup);
@@ -180,6 +188,15 @@ int loclist_search(LocList *ll, const char *root, const char *pattern,
     int out[2], errp[2];
     if (forge_pipe_cloexec(out) != 0) return -1;
     if (forge_pipe_cloexec(errp) != 0) { close(out[0]); close(out[1]); return -1; }
+#ifdef _WIN32
+    pid_t pid = win_spawn(argv, ll->root, NULL, -1, out[1], errp[1], 0);
+    if (pid < 0) {
+        close(out[0]); close(out[1]); close(errp[0]); close(errp[1]);
+        if (err) snprintf(err, err_cap, "could not start %s", argv[0]);
+        return -1;
+    }
+    if (0) {
+#else
     pid_t pid = fork();
     if (pid < 0) {
         close(out[0]); close(out[1]); close(errp[0]); close(errp[1]);
@@ -187,6 +204,7 @@ int loclist_search(LocList *ll, const char *root, const char *pattern,
         return -1;
     }
     if (pid == 0) {
+#endif
         setpgid(0, 0);
         if (chdir(ll->root) != 0) _exit(126);
         int devnull = open("/dev/null", O_RDONLY);

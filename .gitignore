@@ -55,4 +55,5 @@ dkms.conf
 *.dwo
 /forge
 build/
+build-windows/
 net/target/

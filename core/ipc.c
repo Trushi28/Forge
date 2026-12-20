@@ -1,5 +1,6 @@
 #include "ipc.h"
 #include "compat.h"
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -7,10 +8,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include "win_proc.h"
+#include <windows.h>
+#include <io.h>
+#else
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
 
 /* Messages are length-prefixed: [4 bytes big-endian length][JSON] */
 
@@ -18,7 +25,7 @@ void ipc_socket_path(char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
 
     const char *config_home = getenv("XDG_CONFIG_HOME");
-    if (config_home && config_home[0] == '/') {
+    if (config_home && forge_path_is_abs(config_home)) {
         int n = snprintf(out, out_sz, "%s/forge/net/forge-net.sock", config_home);
         if (n < 0 || (size_t)n >= out_sz) out[0] = '\0';
         return;
@@ -44,6 +51,76 @@ void ipc_init(IPCBridge *ipc) {
     ipc->spawn_failures = 0;
 }
 
+void ipc_pipe_name(char *out, size_t out_sz) {
+    /* Windows has no Unix sockets for tokio, so forge-net listens on a named
+       pipe instead, one per config folder, like the socket: the name is a
+       hash of the socket path (lowercase, forward slashes). net/src/main.rs
+       computes the same. */
+    char path[1100];
+    ipc_socket_path(path, sizeof(path));
+    unsigned long long h = 0xcbf29ce484222325ULL;   /* FNV-1a 64 */
+    for (const char *p = path; *p; p++) {
+        unsigned char c = (unsigned char)(*p == '\\' ? '/' : tolower((unsigned char)*p));
+        h ^= c;
+        h *= 0x100000001b3ULL;
+    }
+    snprintf(out, out_sz, "\\\\.\\pipe\\forge-net-%016llx", h);
+}
+
+#ifdef _WIN32
+/* The user a process runs as, as a SID copied into out. */
+static bool process_user(HANDLE process, BYTE *out, DWORD cap) {
+    HANDLE token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
+    BYTE buf[256];
+    DWORD len = 0;
+    bool ok = GetTokenInformation(token, TokenUser, buf, sizeof buf, &len);
+    CloseHandle(token);
+    if (!ok) return false;
+    PSID sid = ((TOKEN_USER *)buf)->User.Sid;
+    DWORD sid_len = GetLengthSid(sid);
+    return sid_len <= cap && CopySid(cap, out, sid);
+}
+
+/* Only talk to a forge-net run by this same user: anyone can create a pipe
+   with this name first. */
+static bool server_is_ours(HANDLE pipe) {
+    ULONG pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &pid)) return false;
+    HANDLE server = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!server) return false;
+    BYTE theirs[SECURITY_MAX_SID_SIZE], mine[SECURITY_MAX_SID_SIZE];
+    bool same = process_user(server, theirs, sizeof theirs) &&
+                process_user(GetCurrentProcess(), mine, sizeof mine) && EqualSid(theirs, mine);
+    CloseHandle(server);
+    return same;
+}
+
+bool ipc_connect(IPCBridge *ipc) {
+    if (ipc->connected) return true;
+    char name[128];
+    ipc_pipe_name(name, sizeof(name));
+    HANDLE h = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeA(name, 200))
+        h = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    if (!server_is_ours(h)) {
+        fprintf(stderr, "forge: %s belongs to another user; not connecting\n", name);
+        CloseHandle(h);
+        return false;
+    }
+    int fd = _open_osfhandle((intptr_t)h, _O_BINARY);
+    if (fd < 0) { CloseHandle(h); return false; }
+    ipc->fd = fd;
+    ipc->connected = true;
+    ipc->read_len = 0;
+    ipc->reconnect_timer = 0;
+    ipc->spawn_failures = 0;
+    return true;
+}
+#else
 bool ipc_connect(IPCBridge *ipc) {
     if (ipc->connected) return true;
 
@@ -85,6 +162,7 @@ bool ipc_connect(IPCBridge *ipc) {
     ipc->spawn_failures = 0;
     return true;
 }
+#endif
 
 void ipc_disconnect(IPCBridge *ipc) {
     if (ipc->fd >= 0) {
@@ -99,6 +177,15 @@ void ipc_disconnect(IPCBridge *ipc) {
    MSG_NOSIGNAL: a dead peer must not kill the editor with SIGPIPE. */
 static bool send_all(int fd, const void *buf, size_t len) {
     const char *p = buf;
+#ifdef _WIN32
+    while (len > 0) {                           /* a pipe write: blocks, no SIGPIPE */
+        int n = write(fd, p, len > 65536 ? 65536 : (unsigned)len);
+        if (n <= 0) return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+#endif
     while (len > 0) {
 #ifdef FORGE_HAVE_MSG_NOSIGNAL
         ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
@@ -154,6 +241,11 @@ int ipc_poll(IPCBridge *ipc) {
             ipc->read_buf = nb;
             ipc->read_cap = ncap;
         }
+#ifdef _WIN32
+        int ready = win_fd_readable(ipc->fd);  /* read() on a pipe would block */
+        if (ready < 0) { ipc_disconnect(ipc); return 0; }
+        if (ready == 0) break;
+#endif
         ssize_t n = read(ipc->fd, ipc->read_buf + ipc->read_len,
                          (size_t)(ipc->read_cap - ipc->read_len));
         if (n > 0) { ipc->read_len += (int)n; continue; }
@@ -215,8 +307,13 @@ static void find_net_binary(char *out, size_t sz) {
         if (slash) { *slash = '\0'; snprintf(dir, sizeof(dir), "%s", exe); }
     }
     const char *roots[] = { env, dir[0] ? dir : NULL, "." };
+#ifdef _WIN32
+    const char *rels[]  = { "forge-net.exe", "net/target/release/forge-net.exe",
+                            "net/target/debug/forge-net.exe" };
+#else
     const char *rels[]  = { "forge-net", "net/target/release/forge-net",
                             "net/target/debug/forge-net" };
+#endif
     for (size_t r = 0; r < 3; r++) {
         if (!roots[r]) continue;
         for (size_t i = 0; i < 3; i++) {
@@ -240,6 +337,21 @@ bool ipc_spawn_net(IPCBridge *ipc) {
     char net_path[1100];
     find_net_binary(net_path, sizeof(net_path));
 
+#ifdef _WIN32
+    {
+        const char *config = getenv("XDG_CONFIG_HOME");
+        char log_path[1100];
+        snprintf(log_path, sizeof(log_path), "%s/forge", config && config[0] ? config : ".");
+        mkdir(log_path, 0700);                 /* first run: nothing made it yet */
+        snprintf(log_path, sizeof(log_path), "%s/forge/forge-net.log", config && config[0] ? config : ".");
+        int log = _open(log_path, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY | _O_NOINHERIT, 0600);
+        const char *argv[] = {net_path, NULL};
+        pid_t pid = win_spawn(argv, NULL, NULL, -1, log, log, WIN_SPAWN_DETACHED);
+        if (log >= 0) close(log);
+        if (pid > 0) { ipc->net_pid = pid; return true; }
+        return false;
+    }
+#endif
     pid_t pid = fork();
     if (pid == 0) {
         setsid();

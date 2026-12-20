@@ -28,6 +28,8 @@ typedef struct {
 
 /* Fill `out` with the socket path. */
 void ipc_socket_path(char *out, size_t out_sz);
+/* Windows: the named pipe forge-net listens on instead of the socket. */
+void ipc_pipe_name(char *out, size_t out_sz);
 
 void ipc_init(IPCBridge *ipc);
 bool ipc_connect(IPCBridge *ipc);

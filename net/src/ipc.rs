@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::collab::{CollabManager, CollabSession};
@@ -283,14 +282,18 @@ async fn write_message(
 
 /// Handle a single connection from the C editor. Co-editing sessions this
 /// editor started or joined end when it disconnects, and the peer is told.
-pub async fn handle_connection(
-    stream: UnixStream,
+pub async fn handle_connection<S>(
+    stream: S,
     guild_state: Arc<Mutex<GuildState>>,
     file_pool: Arc<Mutex<FilePool>>,
     collab_mgr: Arc<Mutex<CollabManager>>,
     peer_runtime: PeerRuntime,
     events: broadcast::Sender<OutgoingMsg>,
-) -> Result<(), IpcError> {
+) -> Result<(), IpcError>
+where
+    // A Unix socket on Linux and macOS, a named pipe on Windows.
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
     let mut owned = std::collections::HashSet::new();
     let result = connection_loop(
         stream,
@@ -336,16 +339,19 @@ fn chat_history_msg(gs: &GuildState) -> OutgoingMsg {
     OutgoingMsg::ChatHistory { messages }
 }
 
-async fn connection_loop(
-    stream: UnixStream,
+async fn connection_loop<S>(
+    stream: S,
     guild_state: Arc<Mutex<GuildState>>,
     file_pool: Arc<Mutex<FilePool>>,
     collab_mgr: Arc<Mutex<CollabManager>>,
     peer_runtime: PeerRuntime,
     events: broadcast::Sender<OutgoingMsg>,
     owned: &mut std::collections::HashSet<u64>,
-) -> Result<(), IpcError> {
-    let (reader, mut writer) = stream.into_split();
+) -> Result<(), IpcError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut event_rx = events.subscribe();
 
     // Replay recent chat so a restarted editor sees the conversation.

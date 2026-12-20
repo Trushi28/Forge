@@ -10,16 +10,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#ifdef _WIN32
+#include "win_console.h"
+#else
 #include <sys/ioctl.h>
 #include <termios.h>
-#include <unistd.h>
+#endif
 
 /* ── Mouse coordinate globals ───────────────────────────────── */
 int g_mouse_x = 0;
 int g_mouse_y = 0;
 
 /* ── Terminal state ─────────────────────────────────────────── */
+#ifndef _WIN32
 static struct termios orig_termios;
+#endif
 static unsigned char pending_input[4];
 static int pending_input_count;
 
@@ -37,7 +43,11 @@ static int src_read(void *out, int n) {
     mem_pos += n;
     return n;
   }
+#ifdef _WIN32
+  return win_console_read(out, n, 100);      /* VTIME=1 below: 100 ms */
+#else
   return (int)read(STDIN_FILENO, out, (size_t)n);
+#endif
 }
 
 static int read_input_byte(unsigned char *out) {
@@ -58,7 +68,11 @@ static void push_input_bytes(const unsigned char *bytes, int count) {
 }
 
 void input_disable_raw_mode(void) {
+#ifdef _WIN32
+  win_console_restore();
+#else
   tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
+#endif
 }
 
 /* When the terminal's erase character is ^H, byte 8 is Backspace rather
@@ -68,6 +82,15 @@ static bool erase_is_ctrl_h;
 void input_set_erase_is_ctrl_h(bool on) { erase_is_ctrl_h = on; }
 
 void input_enable_raw_mode(void) {
+#ifdef _WIN32
+  if (!win_console_raw()) {
+    fprintf(stderr, "forge: needs a console (Windows Terminal, cmd or PowerShell)\n");
+    exit(1);
+  }
+  atexit(input_disable_raw_mode);
+  return;
+#endif
+#ifndef _WIN32
   if (tcgetattr(STDIN_FILENO, &orig_termios) == -1)
     exit(1);
   erase_is_ctrl_h = orig_termios.c_cc[VERASE] == 8;
@@ -85,6 +108,7 @@ void input_enable_raw_mode(void) {
   raw.c_cc[VTIME] = 1;
   if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1)
     exit(1);
+#endif
 }
 
 /* ── Mouse support ──────────────────────────────────────────── */
@@ -345,8 +369,12 @@ void input_set_idle_ms(int ms) { idle_ms = (ms > 0 && ms < 100) ? ms : 0; }
 int input_read_key(void) {
   unsigned char c = 0;
   if (idle_ms && !mem_src && pending_input_count == 0) {
+#ifdef _WIN32
+    if (!win_console_input_ready(idle_ms)) return 0;
+#else
     struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
     if (poll(&pfd, 1, idle_ms) == 0) return 0;
+#endif
   }
   int nread = read_input_byte(&c);
 
@@ -448,12 +476,16 @@ int input_parse_bytes(const unsigned char *bytes, int len, int *used) {
 
 /* ── Terminal size ──────────────────────────────────────────── */
 int input_get_term_size(int *rows, int *cols) {
+#ifdef _WIN32
+  return win_console_size(rows, cols) ? 0 : -1;
+#else
   struct winsize ws;
   if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == -1 || ws.ws_col == 0)
     return -1;
   *cols = ws.ws_col;
   *rows = ws.ws_row;
   return 0;
+#endif
 }
 
 /* ── [keys] key names ──────────────────────────────────────── */

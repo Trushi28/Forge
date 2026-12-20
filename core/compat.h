@@ -9,6 +9,8 @@
    only on a Mac. */
 
 #include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <sys/stat.h>
@@ -22,14 +24,31 @@
 #define FORGE_HAVE_SOCK_CLOEXEC 1
 #endif
 
-#ifdef __APPLE__
+#if defined(_WIN32)
+#include <time.h>
+/* Windows' struct stat has whole seconds only. */
+#define FORGE_ST_MTIM(st) ((struct timespec){(st).st_mtime, 0})
+#elif defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <stdint.h>
 /* struct stat spells the nanosecond times st_mtimespec on macOS. */
 #define FORGE_ST_MTIM(st) ((st).st_mtimespec)
-#else
+#endif
+#if !defined(_WIN32) && !defined(__APPLE__)
 #define FORGE_ST_MTIM(st) ((st).st_mtim)
 #endif
+
+/* An absolute path: "/x", and on Windows also "C:/x", "C:\\x" and "\\\\server". */
+static inline bool forge_path_is_abs(const char *p) {
+    if (!p || !p[0]) return false;
+    if (p[0] == '/') return true;
+#ifdef _WIN32
+    if (p[0] == '\\') return true;
+    if (((p[0] | 32) >= 'a' && (p[0] | 32) <= 'z') && p[1] == ':' && (p[2] == '/' || p[2] == '\\'))
+        return true;
+#endif
+    return false;
+}
 
 /* pipe() with close-on-exec set on both ends. */
 static inline int forge_pipe_cloexec(int fds[2]) {
@@ -54,6 +73,12 @@ static inline bool forge_exe_path(char *out, size_t cap) {
     ssize_t n = readlink("/proc/self/exe", out, cap - 1);
     if (n <= 0) return false;
     out[n] = '\0';
+    return true;
+#elif defined(_WIN32)
+    char *self = NULL;
+    if (_get_pgmptr(&self) != 0 || !self || strlen(self) >= cap) return false;
+    snprintf(out, cap, "%s", self);
+    for (char *p = out; *p; p++) if (*p == '\\') *p = '/';
     return true;
 #elif defined(__APPLE__)
     uint32_t size = (uint32_t)cap;

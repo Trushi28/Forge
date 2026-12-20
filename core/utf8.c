@@ -158,6 +158,8 @@ int utf8_codepoint_width(uint32_t cp) {
   if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return 1;
 #ifdef HAS_UTF8PROC
   int width = utf8proc_charwidth((utf8proc_int32_t)cp);
+#elif defined(_WIN32)
+  int width = -1;    /* no wcwidth in the Windows C runtime: the ranges below decide */
 #else
   int width = wcwidth((wchar_t)cp);
 #endif

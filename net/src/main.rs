@@ -9,6 +9,7 @@ use forge_net::transfer;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::{Mutex, broadcast};
 
@@ -36,11 +37,21 @@ async fn main() {
     let net_dir = net_config_dir();
     let _ = std::fs::create_dir_all(&net_dir);
     let sock = socket_path();
-    if tokio::net::UnixStream::connect(&sock).await.is_ok() {
-        eprintln!("forge-net: already running on {}", sock.display());
+    #[cfg(unix)]
+    {
+        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            eprintln!("forge-net: already running on {}", sock.display());
+            return;
+        }
+        let _ = std::fs::remove_file(&sock);
+    }
+    #[cfg(windows)]
+    let pipe_name = pipe::name(&sock);
+    #[cfg(windows)]
+    if tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_name).is_ok() {
+        eprintln!("forge-net: already running on {pipe_name}");
         return;
     }
-    let _ = std::fs::remove_file(&sock);
 
     // Initialize guild state and load config
     let guild_state = Arc::new(Mutex::new(guild::GuildState::new()));
@@ -131,7 +142,55 @@ async fn main() {
         }
     });
 
+    let ctx = Conn {
+        gs: guild_state.clone(),
+        fp: file_pool.clone(),
+        cm: collab_mgr.clone(),
+        pr: peer_runtime.clone(),
+        ev: events.clone(),
+    };
+
+    // Windows: a named pipe that only this user can open, one instance per
+    // editor connection (core/ipc.c connects to the same name).
+    #[cfg(windows)]
+    {
+        let mut server = match pipe::create(&pipe_name, true) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("forge-net: failed to create pipe {pipe_name}: {e}");
+                return;
+            }
+        };
+        eprintln!("forge-net: listening on {pipe_name}");
+        let shutdown = tokio::signal::ctrl_c();
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                result = server.connect() => {
+                    if let Err(e) = result {
+                        eprintln!("forge-net: accept error: {e}");
+                        continue;
+                    }
+                    let next = match pipe::create(&pipe_name, false) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("forge-net: failed to create pipe {pipe_name}: {e}");
+                            return;
+                        }
+                    };
+                    let connected = std::mem::replace(&mut server, next);
+                    ctx.spawn(connected);
+                }
+                _ = &mut shutdown => {
+                    eprintln!("forge-net: shutting down...");
+                    return;
+                }
+            }
+        }
+    }
+
     // Listen for connections from the C editor
+    #[cfg(unix)]
     let listener = match UnixListener::bind(&sock) {
         Ok(l) => l,
         Err(e) => {
@@ -147,28 +206,21 @@ async fn main() {
         let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
     }
 
+    #[cfg(unix)]
     eprintln!("forge-net: listening on {}", sock.display());
 
     // Handle graceful shutdown
+    #[cfg(unix)]
     let shutdown = tokio::signal::ctrl_c();
+    #[cfg(unix)]
     tokio::pin!(shutdown);
 
+    #[cfg(unix)]
     loop {
         tokio::select! {
             result = listener.accept() => {
                 match result {
-                    Ok((stream, _addr)) => {
-                        let gs = guild_state.clone();
-                        let fp = file_pool.clone();
-                        let cm = collab_mgr.clone();
-                        let pr = peer_runtime.clone();
-                        let ev = events.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = ipc::handle_connection(stream, gs, fp, cm, pr, ev).await {
-                                eprintln!("forge-net: connection error: {}", e);
-                            }
-                        });
-                    }
+                    Ok((stream, _addr)) => ctx.spawn(stream),
                     Err(e) => {
                         eprintln!("forge-net: accept error: {}", e);
                     }
@@ -183,6 +235,121 @@ async fn main() {
     }
 }
 
+/// What a connection from the editor needs.
+struct Conn {
+    gs: Arc<Mutex<guild::GuildState>>,
+    fp: Arc<Mutex<FilePool>>,
+    cm: Arc<Mutex<CollabManager>>,
+    pr: PeerRuntime,
+    ev: broadcast::Sender<ipc::OutgoingMsg>,
+}
+
+impl Conn {
+    fn spawn<S>(&self, stream: S)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+    {
+        let (gs, fp, cm, pr, ev) =
+            (self.gs.clone(), self.fp.clone(), self.cm.clone(), self.pr.clone(), self.ev.clone());
+        tokio::spawn(async move {
+            if let Err(e) = ipc::handle_connection(stream, gs, fp, cm, pr, ev).await {
+                eprintln!("forge-net: connection error: {}", e);
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+mod pipe {
+    //! The editor link on Windows, where tokio has no Unix sockets.
+    use std::io;
+    use std::path::Path;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// One pipe per config folder, as one socket per folder elsewhere: a hash
+    /// of the socket path, lowercased with forward slashes. core/ipc.c
+    /// (ipc_pipe_name) computes the same.
+    pub fn name(socket: &Path) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in socket.to_string_lossy().bytes() {
+            let c = if b == b'\\' { b'/' } else { b.to_ascii_lowercase() };
+            h ^= c as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!(r"\\.\pipe\forge-net-{h:016x}")
+    }
+
+    /// The current user's SID as text ("S-1-5-21-...").
+    fn user_sid() -> io::Result<String> {
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buf = vec![0u8; 256];
+            let mut len = 0u32;
+            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len);
+            CloseHandle(token);
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut text: *mut u16 = std::ptr::null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut n = 0;
+            while *text.add(n) != 0 {
+                n += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+            Ok(sid)
+        }
+    }
+
+    /// A pipe instance that only this user (and SYSTEM) can open, and no
+    /// remote machine: the default pipe ACL would let every local account
+    /// read it.
+    pub fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+        let sddl = format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", user_sid()?);
+        let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            let server = ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(name, (&mut sa as *mut SECURITY_ATTRIBUTES).cast());
+            LocalFree(sd);
+            server
+        }
+    }
+}
+
 fn socket_path() -> PathBuf {
     net_config_dir().join("forge-net.sock")
 }
@@ -192,6 +359,13 @@ fn net_config_dir() -> PathBuf {
         let path = PathBuf::from(config_home);
         if path.is_absolute() {
             return path.join("forge/net");
+        }
+    }
+    // Windows: %APPDATA%, as the editor's win_env_defaults() sets it.
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata.replace('\\', "/")).join("forge/net");
         }
     }
 

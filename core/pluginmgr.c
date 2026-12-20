@@ -1,4 +1,5 @@
 #include "pluginmgr.h"
+#include "compat.h"
 #include "registry.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -510,7 +511,7 @@ bool pluginmgr_remove(const char *plugins_dir, const char *name, char *msg, size
 static bool default_dir(char *out, size_t cap) {
     const char *xdg = getenv("XDG_CONFIG_HOME");
     int n;
-    if (xdg && xdg[0] == '/') n = snprintf(out, cap, "%s/forge/plugins", xdg);
+    if (xdg && forge_path_is_abs(xdg)) n = snprintf(out, cap, "%s/forge/plugins", xdg);
     else {
         const char *home = getenv("HOME");
         if (!home || !*home) return false;

@@ -1,4 +1,5 @@
 #include "config.h"
+#include "compat.h"
 #include "input.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -661,7 +662,8 @@ const char *config_default_path(void) {
     /* Same rule as the profile, plugins and forge-net: an absolute
        $XDG_CONFIG_HOME wins, otherwise ~/.config. */
     const char *xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg && xdg[0] == '/') {
+    /* On Windows win_env_defaults() points it at %APPDATA% (C:/...). */
+    if (xdg && forge_path_is_abs(xdg)) {
         snprintf(path, sizeof(path), "%s/forge/config.toml", xdg);
         return path;
     }

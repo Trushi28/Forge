@@ -137,6 +137,9 @@ void render_references_panel(Rect rc) {
       const char *path = loc->uri;
       if (strncmp(path, "file://", 7) == 0) {
         path += 7;
+#ifdef _WIN32
+        if (path[0] == '/' && path[1] && path[2] == ':') path++;   /* /C:/x */
+#endif
       }
       const char *display_path = path;
       bool matched = false;

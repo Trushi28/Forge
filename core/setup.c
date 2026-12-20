@@ -4,6 +4,7 @@
    The checks and the file writer are separate from the prompts so the tests
    can call them without a terminal. */
 #include "setup.h"
+#include "compat.h"
 #include "ipc.h"
 #include "netjson.h"
 #include <ctype.h>
@@ -64,7 +65,7 @@ int setup_parse_port(const char *s) {
 void setup_profile_path(char *out, size_t cap) {
   const char *xdg = getenv("XDG_CONFIG_HOME");
   const char *home = getenv("HOME");
-  if (xdg && xdg[0] == '/') snprintf(out, cap, "%s/forge/profile.toml", xdg);
+  if (xdg && forge_path_is_abs(xdg)) snprintf(out, cap, "%s/forge/profile.toml", xdg);
   else if (home && home[0]) snprintf(out, cap, "%s/.config/forge/profile.toml", home);
   else snprintf(out, cap, "profile.toml");
 }

@@ -446,16 +446,16 @@ async fn test_ipc_chat_does_not_deadlock_daemon() {
         rtc_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
     };
 
-    let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+    let (mut client, server) = tokio::io::duplex(4 << 20);
     tokio::spawn(forge_net::ipc::handle_connection(
         server, guild_state, file_pool, collab_mgr, rt, events,
     ));
 
-    async fn send(c: &mut tokio::net::UnixStream, json: &str) {
+    async fn send(c: &mut tokio::io::DuplexStream, json: &str) {
         c.write_all(&(json.len() as u32).to_be_bytes()).await.unwrap();
         c.write_all(json.as_bytes()).await.unwrap();
     }
-    async fn recv(c: &mut tokio::net::UnixStream) -> String {
+    async fn recv(c: &mut tokio::io::DuplexStream) -> String {
         let mut h = [0u8; 4];
         c.read_exact(&mut h).await.unwrap();
         let mut b = vec![0u8; u32::from_be_bytes(h) as usize];
@@ -484,7 +484,7 @@ async fn test_ipc_chat_does_not_deadlock_daemon() {
 // ═══════════════════════════════════════════════════════════════
 
 struct Harness {
-    client: tokio::net::UnixStream,
+    client: tokio::io::DuplexStream,
     guild_state: std::sync::Arc<tokio::sync::Mutex<GuildState>>,
     collab_mgr: std::sync::Arc<tokio::sync::Mutex<CollabManager>>,
     runtime: forge_net::peer::PeerRuntime,
@@ -513,7 +513,7 @@ impl Harness {
             listen_port: 0,
             rtc_peers: Arc::new(Mutex::new(std::collections::HashMap::new())),
         };
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (client, server) = tokio::io::duplex(4 << 20);
         tokio::spawn(forge_net::ipc::handle_connection(
             server,
             guild_state.clone(),

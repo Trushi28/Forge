@@ -1,6 +1,7 @@
 /* Guild in the editor: the colon commands (:invite, :chat, :collab ...), the
    messages that come back from forge-net, and the Guild panel. */
 #include "guildui.h"
+#include "compat.h"
 #include "editor.h"
 #include "collab.h"
 #include "layout.h"
@@ -1263,7 +1264,7 @@ static void ping_jump(void) {
     render_set_status(&E.render, "Cannot find this project's folder");
     return;
   }
-  if (E.ping.file[0] == '/') snprintf(full, sizeof(full), "%s", E.ping.file);
+  if (forge_path_is_abs(E.ping.file)) snprintf(full, sizeof(full), "%s", E.ping.file);
   else snprintf(full, sizeof(full), "%s/%s", rroot, E.ping.file);
   struct stat st;
   size_t rl = strlen(rroot);

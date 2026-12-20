@@ -4,10 +4,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <limits.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 static FILE *open_read_command(const char *command) {
     return popen(command, "r");
 }
+#endif
 
 bool clipboard_normalize(const char *input, size_t input_len,
                          char **out, size_t *out_len) {
@@ -35,6 +40,64 @@ bool clipboard_normalize(const char *input, size_t input_len,
     return true;
 }
 
+#ifdef _WIN32
+/* The Windows clipboard holds UTF-16 with \r\n line ends. */
+static bool open_clipboard(void) {
+    for (int i = 0; i < 10; i++) {          /* another program may hold it briefly */
+        if (OpenClipboard(NULL)) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+bool clipboard_read(char **out, size_t *out_len) {
+    if (!out || !out_len) return false;
+    *out = NULL;
+    *out_len = 0;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !open_clipboard()) return false;
+    bool ok = false;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t *w = h ? GlobalLock(h) : NULL;
+    if (w) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+        if (n > 0 && (size_t)n - 1 <= CLIPBOARD_MAX_BYTES) {
+            char *raw = malloc((size_t)n);
+            if (raw && WideCharToMultiByte(CP_UTF8, 0, w, -1, raw, n, NULL, NULL) == n)
+                ok = clipboard_normalize(raw, (size_t)n - 1, out, out_len);
+            free(raw);
+        }
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    return ok;
+}
+
+bool clipboard_write(const char *text, size_t len) {
+    if ((!text && len) || len > CLIPBOARD_MAX_BYTES || len > INT_MAX / 2) return false;
+    /* \n becomes \r\n, then UTF-8 becomes UTF-16 */
+    char *crlf = malloc(len * 2 + 1);
+    if (!crlf) return false;
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] == '\n' && (i == 0 || text[i - 1] != '\r')) crlf[n++] = '\r';
+        crlf[n++] = text[i];
+    }
+    int wn = n ? MultiByteToWideChar(CP_UTF8, 0, crlf, (int)n, NULL, 0) : 0;
+    if (n && wn <= 0) { free(crlf); return false; }
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, ((size_t)wn + 1) * sizeof(wchar_t));
+    wchar_t *w = mem ? GlobalLock(mem) : NULL;
+    if (!w) { if (mem) GlobalFree(mem); free(crlf); return false; }
+    if (n) MultiByteToWideChar(CP_UTF8, 0, crlf, (int)n, w, wn);
+    w[wn] = 0;
+    GlobalUnlock(mem);
+    free(crlf);
+    if (!open_clipboard()) { GlobalFree(mem); return false; }
+    bool ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem) != NULL;
+    CloseClipboard();
+    if (!ok) GlobalFree(mem);           /* on success the clipboard owns it */
+    return ok;
+}
+#else
 static bool read_from(const char *command, char **out, size_t *out_len) {
     FILE *pipe = open_read_command(command);
     if (!pipe) return false;
@@ -133,3 +196,4 @@ bool clipboard_write(const char *text, size_t len) {
         if (write_to(commands[i], text ? text : "", len)) return true;
     return false;
 }
+#endif

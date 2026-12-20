@@ -174,3 +174,40 @@ jobs:
 
     - name: Smoke test
       run: ./forge --version
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: msys2/setup-msys2@v2
+      with:
+        msystem: MINGW64
+        install: make mingw-w64-x86_64-gcc grep
+
+    # libgit2, utf8proc and tree-sitter are optional; the Windows build is
+    # checked without them, as a cross build defaults to.
+    - name: Build
+      run: make -j"$(nproc)" WITH_GIT=0 WITH_UTF8PROC=0 WITH_TREE_SITTER=0
+
+    - name: Run C core tests
+      run: make test WITH_GIT=0 WITH_UTF8PROC=0 WITH_TREE_SITTER=0
+
+    - name: Smoke test
+      run: ./forge.exe --version
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+
+    - name: Build, test and lint forge-net
+      shell: pwsh
+      run: |
+        cd net
+        cargo build
+        cargo test
+        cargo clippy --all-targets -- -D warnings

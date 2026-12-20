@@ -468,6 +468,10 @@ fn restrict_file_permissions(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
+    // Windows: the file lives under %APPDATA%, whose ACL (inherited by new
+    // files) already limits it to the user, SYSTEM and administrators.
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 #[cfg(test)]

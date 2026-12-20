@@ -41,6 +41,10 @@
 #include <time.h>
 #include <unistd.h>
 #include "compat.h"
+#ifdef _WIN32
+#include "win_console.h"
+#include "win_proc.h"
+#endif
 #ifdef FORGE_HAVE_INOTIFY
 #include <sys/inotify.h>
 #endif
@@ -1749,7 +1753,7 @@ static void close_active_buffer_now(void);
    current directory), else that directory itself. */
 void project_root(char *out, size_t cap) {
   char start[PATH_MAX];
-  if (E.filepath && E.filepath[0] == '/') {
+  if (E.filepath && forge_path_is_abs(E.filepath)) {
     snprintf(start, sizeof(start), "%s", E.filepath);
     char *slash = strrchr(start, '/');
     if (slash && slash != start) *slash = '\0';
@@ -1778,7 +1782,7 @@ Rect editor_content_rect(void) { return g_content_rect; }
 /* Open path (absolute, or relative to root) at 1-based line/col. */
 bool goto_location(const char *root, const char *path, int line, int col) {
   char full[PATH_MAX];
-  if (path[0] == '/') snprintf(full, sizeof(full), "%s", path);
+  if (forge_path_is_abs(path)) snprintf(full, sizeof(full), "%s", path);
   else snprintf(full, sizeof(full), "%s/%s", root, path);
   char abs_target[PATH_MAX];
   if (!realpath(full, abs_target)) {
@@ -3051,7 +3055,7 @@ static bool absolutize_path(const char *in, char *out, size_t cap) {
     if (!home) return false;
     return snprintf(out, cap, "%s%s", home, in + 1) < (int)cap;
   }
-  if (in[0] == '/') return snprintf(out, cap, "%s", in) < (int)cap;
+  if (forge_path_is_abs(in)) return snprintf(out, cap, "%s", in) < (int)cap;
   char cwd[1024];
   if (!getcwd(cwd, sizeof(cwd))) return false;
   return snprintf(out, cap, "%s/%s", cwd, in) < (int)cap;
@@ -4495,7 +4499,7 @@ static bool plugin_open_file(const char *path, char *err, size_t err_cap) {
     snprintf(err, err_cap, "no project");
     return false;
   }
-  if (path[0] == '/') snprintf(full, sizeof(full), "%s", path);
+  if (forge_path_is_abs(path)) snprintf(full, sizeof(full), "%s", path);
   else snprintf(full, sizeof(full), "%s/%s", real_root, path);
   struct stat st;
   if (!realpath(full, target) || stat(target, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -6090,6 +6094,9 @@ static void session_save_now(void) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+  win_env_defaults();
+#endif
   if (argc >= 2 && strcmp(argv[1], "plugin") == 0) {
     pluginmgr_set_forge_version(FORGE_VERSION);
     return plugin_cli(argc - 1, argv + 1);
@@ -6145,7 +6152,7 @@ int main(int argc, char **argv) {
     char resolved[PATH_MAX];
     if (realpath(cli_paths[cli_count], resolved))
       snprintf(cli_paths[cli_count], sizeof(cli_paths[0]), "%s", resolved);
-    else if (cli_paths[cli_count][0] != '/') {
+    else if (!forge_path_is_abs(cli_paths[cli_count])) {
       /* New file: make it absolute so LSP/git/swap see a stable path. */
       char cwd[1024], joined[1024];
       if (getcwd(cwd, sizeof(cwd)) &&
@@ -6595,6 +6602,9 @@ int main(int argc, char **argv) {
     plugin_workers_poll(&E.plugins);
 
     /* Handle terminal resize */
+#ifdef _WIN32
+    if (win_console_take_resize()) g_resized = 1;   /* no SIGWINCH on Windows */
+#endif
     if (g_resized) {
       g_resized = 0;
       if (input_get_term_size(&term_rows, &term_cols) == 0) {

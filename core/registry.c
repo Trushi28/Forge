@@ -5,7 +5,11 @@
    manifest, checked as before. Everything read from the network is cut to
    size and has its control characters removed before it is printed. */
 #include "registry.h"
+#include "compat.h"
 #include "netjson.h"
+#ifdef _WIN32
+#include "win_proc.h"
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -140,6 +144,20 @@ bool registry_matches(const RegistryEntry *e, const char *term) {
 static char *fetch_url(const char *url, size_t max) {
   int fds[2];
   if (pipe(fds) != 0) return NULL;
+#ifdef _WIN32
+  char maxsize[32];
+  snprintf(maxsize, sizeof(maxsize), "%zu", max);
+  /* curl.exe ships with Windows 10 and later. */
+  const char *argv[] = {"curl", "-fsSL", "--proto", "=https", "--max-time", "15", "--max-filesize",
+                        maxsize, "-H", "Accept: application/vnd.github+json", "-A",
+                        "forge-plugin-search", "--", url, NULL};
+  pid_t pid = win_spawn(argv, NULL, NULL, -1, fds[1], -1, 0);
+  close(fds[1]);
+  if (pid < 0) {
+    close(fds[0]);
+    return NULL;
+  }
+#else
   pid_t pid = fork();
   if (pid < 0) {
     close(fds[0]);
@@ -160,6 +178,7 @@ static char *fetch_url(const char *url, size_t max) {
     _exit(127);
   }
   close(fds[1]);
+#endif
   size_t cap = 65536, len = 0;
   char *buf = malloc(cap + 1);
   bool too_big = false;
@@ -199,9 +218,13 @@ static char *read_file(const char *path, size_t max) {
 }
 
 static void cache_path(char *out, size_t cap) {
+#ifdef _WIN32
+  const char *local = getenv("LOCALAPPDATA");
+  if (local && local[0]) { snprintf(out, cap, "%s/forge/registry.md", local); return; }
+#endif
   const char *xdg = getenv("XDG_CACHE_HOME");
   const char *home = getenv("HOME");
-  if (xdg && xdg[0] == '/') snprintf(out, cap, "%s/forge/registry.md", xdg);
+  if (xdg && forge_path_is_abs(xdg)) snprintf(out, cap, "%s/forge/registry.md", xdg);
   else if (home && home[0]) snprintf(out, cap, "%s/.cache/forge/registry.md", home);
   else out[0] = '\0';
 }
@@ -230,7 +253,7 @@ static void write_cache(const char *path, const char *text) {
 static char *load_registry(bool offline, bool *from_cache) {
   *from_cache = false;
   const char *url = getenv("FORGE_REGISTRY_URL");
-  if (url && url[0] == '/') return read_file(url, REGISTRY_MAX_BYTES);
+  if (url && forge_path_is_abs(url)) return read_file(url, REGISTRY_MAX_BYTES);
   if (!url || !url[0]) url = REGISTRY_URL;
   char cache[1024];
   cache_path(cache, sizeof(cache));

@@ -1,4 +1,8 @@
 #include "lsp.h"
+#include "compat.h"
+#ifdef _WIN32
+#include "win_proc.h"
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -618,14 +622,32 @@ void lsp_path_to_uri(const char *path, char *uri, size_t uri_sz) {
     if (!path) return;
     char abs[PATH_MAX];
     const char *source = path;
-    if (path[0] != '/') source = realpath(path, abs) ? abs : path;
+    if (!forge_path_is_abs(path)) source = realpath(path, abs) ? abs : path;
     size_t used = 0;
+#ifdef _WIN32
+    /* C:/dir/file -> file:///C:/dir/file (RFC 8089: the path starts with /) */
+    const char prefix[] = "file:///";
+    if (source[0] == '/') source++;      /* already rooted: avoid file:////x */
+#else
     const char prefix[] = "file://";
+#endif
     if (sizeof(prefix) - 1 >= uri_sz) return;
     memcpy(uri, prefix, sizeof(prefix) - 1);
     used = sizeof(prefix) - 1;
     static const char hex[] = "0123456789ABCDEF";
     for (const unsigned char *p = (const unsigned char *)source; *p; p++) {
+#ifdef _WIN32
+        if (*p == '\\') {                    /* Windows separator */
+            if (used + 1 >= uri_sz) { uri[0] = '\0'; return; }
+            uri[used++] = '/';
+            continue;
+        }
+        if (*p == ':' && p == (const unsigned char *)source + 1) {   /* drive colon */
+            if (used + 1 >= uri_sz) { uri[0] = '\0'; return; }
+            uri[used++] = ':';
+            continue;
+        }
+#endif
         bool safe = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
                     (*p >= '0' && *p <= '9') || *p == '/' || *p == '-' ||
                     *p == '_' || *p == '.' || *p == '~';
@@ -704,6 +726,17 @@ LSPClient *lsp_start(const char *server_cmd, const char *root_path) {
         free(argv); free(argv_storage); return NULL;
     }
 
+#ifdef _WIN32
+    /* stderr goes to NUL, as /dev/null below; the server runs in the project. */
+    pid_t pid = win_spawn((const char *const *)argv, root_path, NULL,
+                          pipe_stdin[0], pipe_stdout[1], -1, 0);
+    if (pid < 0) {
+        close(pipe_stdin[0]); close(pipe_stdin[1]);
+        close(pipe_stdout[0]); close(pipe_stdout[1]);
+        free(argv); free(argv_storage); return NULL;
+    }
+    if (0) {
+#else
     pid_t pid = fork();
     if (pid < 0) {
         close(pipe_stdin[0]); close(pipe_stdin[1]);
@@ -712,6 +745,7 @@ LSPClient *lsp_start(const char *server_cmd, const char *root_path) {
     }
 
     if (pid == 0) {
+#endif
         (void)setpgid(0, 0);
         /* Child: redirect stdin/stdout */
         dup2(pipe_stdin[0],  STDIN_FILENO);
@@ -1302,6 +1336,13 @@ bool lsp_uri_to_path(const char *uri, char *path, size_t path_sz) {
         }
     }
     path[o] = '\0';
+#ifdef _WIN32
+    /* /C:/dir -> C:/dir (the drive colon may have come in as %3A) */
+    if (o >= 3 && path[0] == '/' && isalpha((unsigned char)path[1]) && path[2] == ':') {
+        memmove(path, path + 1, o);
+        o--;
+    }
+#endif
     return *p == '\0' && o > 0;
 }
 

@@ -1,5 +1,8 @@
 #include "plugin.h"
 #include "compat.h"
+#ifdef _WIN32
+#include "win_proc.h"
+#endif
 #include "forge_api.h"
 #include "buffer.h"
 #include "render.h"
@@ -133,7 +136,7 @@ static EditorContext *g_editor_ctx = NULL;
 
 static bool plugin_user_dir(char *out, size_t cap) {
     const char *xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg && xdg[0] == '/') {
+    if (xdg && forge_path_is_abs(xdg)) {
         int n = snprintf(out, cap, "%s/forge/plugins", xdg);
         return n >= 0 && (size_t)n < cap;
     }
@@ -201,8 +204,14 @@ static bool build_worker_c(const char *source, const char *output) {
     }
     close(tmpfd);
 
+#ifdef _WIN32
+    const char *cc_argv[] = {"gcc", "-std=c11", "-O2", "-Wall", "-Wextra", source, "-o", temp, NULL};
+    pid_t pid = win_spawn(cc_argv, NULL, NULL, -1, 1, 2, WIN_SPAWN_CONSOLE);
+    if (0) {
+#else
     pid_t pid = fork();
     if (pid == 0) {
+#endif
         execlp("cc", "cc", "-std=c11", "-O2", "-Wall", "-Wextra",
                source, "-o", temp, (char *)NULL);
         perror("forge: execute C compiler");
@@ -669,6 +678,17 @@ static bool expand_file_token(const char *command, const char *filepath,
         }
 
         const char *value = filepath ? filepath : "";
+#ifdef _WIN32
+        /* cmd.exe: double quotes (a Windows path cannot contain one). */
+        size_t vlen = strlen(value);
+        if (strchr(value, '"') || elen + vlen + 3 >= cap) return false;
+        expanded[elen++] = '"';
+        memcpy(expanded + elen, value, vlen);
+        elen += vlen;
+        expanded[elen++] = '"';
+        i += 4;
+        continue;
+#endif
         if (elen + 2 >= cap) return false;
         expanded[elen++] = '\'';
         for (const char *p = value; *p; p++) {
@@ -699,6 +719,12 @@ void plugin_run_hook_env(const char *command, const char *filepath, const char *
     char expanded[4096];
     if (!expand_file_token(command, filepath, expanded, sizeof(expanded))) return;
 
+#ifdef _WIN32
+    /* cmd.exe /c, in the background, output discarded, like sh -c below. */
+    (void)win_spawn_shell(expanded, cwd, env, -1, -1, -1, WIN_SPAWN_DETACHED);
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    return;
+#endif
     /* Fork and exec in background */
     pid_t pid = fork();
     if (pid == 0) {
@@ -1439,13 +1465,21 @@ int plugin_run_command_sync(const char *command, const char *filepath,
     if (!expand_file_token(command, filepath, expanded, sizeof(expanded))) return -1;
     int errpipe[2];
     if (pipe(errpipe) != 0) return -1;
+#ifdef _WIN32
+    pid_t pid = win_spawn_shell(expanded, NULL, NULL, -1, -1, errpipe[1], 0);
+#else
     pid_t pid = fork();
+#endif
     if (pid < 0) {
         close(errpipe[0]);
         close(errpipe[1]);
         return -1;
     }
+#ifdef _WIN32
+    if (0) {
+#else
     if (pid == 0) {
+#endif
         setsid();
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
@@ -1465,7 +1499,11 @@ int plugin_run_command_sync(const char *command, const char *filepath,
     for (;;) {
         char tmp[256];
         ssize_t n;
-        while ((n = read(errpipe[0], tmp, sizeof(tmp))) > 0) {
+        while (
+#ifdef _WIN32
+               win_fd_readable(errpipe[0]) > 0 &&     /* read() on a pipe blocks there */
+#endif
+               (n = read(errpipe[0], tmp, sizeof(tmp))) > 0) {
             for (ssize_t k = 0; k < n && err && got + 1 < err_cap; k++)
                 err[got++] = tmp[k] == '\n' ? ' ' : tmp[k];
         }

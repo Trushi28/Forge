@@ -31,6 +31,20 @@
 #include <assert.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+
+/* Remove a test folder and everything in it. */
+static int rm_tree(const char *path) {
+    char cmd[1200];
+#ifdef _WIN32
+    char win[1024];
+    snprintf(win, sizeof win, "%s", path);
+    for (char *p = win; *p; p++) if (*p == '/') *p = '\\';
+    snprintf(cmd, sizeof cmd, "rmdir /s /q \"%s\"", win);
+#else
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", path);
+#endif
+    return system(cmd);
+}
 #include <unistd.h>
 
 /* ═══════════════════════════════════════════════════════════════
@@ -277,6 +291,15 @@ static void test_lsp_uri_escapes_path_bytes(void) {
     char uri[256];
     lsp_path_to_uri("/tmp/Forge files/a#b%.c", uri, sizeof(uri));
     ASSERT_EQ_STR(uri, "file:///tmp/Forge%20files/a%23b%25.c");
+#ifdef _WIN32
+    char path[256];
+    lsp_path_to_uri("C:\\src\\my app\\x.c", uri, sizeof(uri));
+    ASSERT_EQ_STR(uri, "file:///C:/src/my%20app/x.c");
+    CHECK(lsp_uri_to_path(uri, path, sizeof(path)), "drive URI decodes");
+    ASSERT_EQ_STR(path, "C:/src/my app/x.c");
+    CHECK(lsp_uri_to_path("file:///c%3A/src/x.c", path, sizeof(path)), "escaped drive colon decodes");
+    ASSERT_EQ_STR(path, "c:/src/x.c");
+#endif
 }
 
 static void test_lsp_did_change_keeps_document_identity(void) {
@@ -712,7 +735,11 @@ static void test_session_round_trip_and_safety(void) {
     snprintf(s.pane_shape, sizeof(s.pane_shape), "s50(p,t50(p,p))");
     CHECK(session_save_to(file, &s), "save creates the folder and the file");
     struct stat st;
+#ifndef _WIN32   /* no Unix permission bits on Windows */
     CHECK(stat(file, &st) == 0 && (st.st_mode & 077) == 0, "the file is private");
+#else
+    (void)st;
+#endif
 
     Session r;
     CHECK(session_load_from(file, "/home/u/proj", &r), "load");
@@ -759,9 +786,7 @@ static void test_session_round_trip_and_safety(void) {
                 CHECK(r.pane_file[k] >= -1 && r.pane_file[k] < r.file_count, "pane file in range");
         }
     }
-    char cmd[400];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    (void)system(cmd);
+    (void)rm_tree(dir);
 }
 
 static void write_file_mode(const char *path, const char *text, mode_t mode) {
@@ -791,7 +816,9 @@ static void test_plugin_manager_install_enable_remove(void) {
 
     struct stat st;
     snprintf(path, sizeof(path), "%s/autopairs/autopairs.forge-plugin", plugins);
+#ifndef _WIN32   /* no Unix permission bits on Windows */
     CHECK(stat(path, &st) == 0 && (st.st_mode & 0100), "the worker is installed executable");
+#endif
 
     PluginInfo list[8];
     int n = pluginmgr_scan(plugins, list, 8);
@@ -828,9 +855,7 @@ static void test_plugin_manager_install_enable_remove(void) {
     ASSERT_EQ_INT(pluginmgr_enabled_workers(plugins, list, 8), 0);   /* removal also cleared the enabled state */
 
     /* tidy up */
-    char cmd[700];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
-    (void)system(cmd);
+    (void)rm_tree(root);
 }
 
 static void test_key_names_parse(void) {
@@ -915,8 +940,12 @@ static void test_hook_env_and_cwd(void) {
     char dir[] = "/tmp/forge-hook-XXXXXX";
     CHECK(mkdtemp(dir) != NULL, "temp dir");
     const char *env[] = {"FORGE_COMMIT=abc1234", "FORGE_COMMIT_MESSAGE=it's \"quoted\"", NULL};
+#ifdef _WIN32
+    plugin_run_hook_env("echo %FORGE_COMMIT%^|%FORGE_COMMIT_MESSAGE%>hook.out", NULL, dir, env);
+#else
     plugin_run_hook_env("printf '%s|%s' \"$FORGE_COMMIT\" \"$FORGE_COMMIT_MESSAGE\" > hook.out",
                         NULL, dir, env);
+#endif
     char path[256], got[128] = "";
     snprintf(path, sizeof(path), "%s/hook.out", dir);
     for (int i = 0; i < 100 && !got[0]; i++) {
@@ -924,6 +953,7 @@ static void test_hook_env_and_cwd(void) {
         FILE *f = fopen(path, "r");
         if (f) { size_t n = fread(got, 1, sizeof(got) - 1, f); got[n] = '\0'; fclose(f); }
     }
+    got[strcspn(got, "\r\n")] = '\0';     /* cmd's echo ends the line */
     CHECK(!strcmp(got, "abc1234|it's \"quoted\""), "hook ran in cwd with the variables set");
     unlink(path);
     rmdir(dir);
@@ -1513,6 +1543,11 @@ int main(void) {
     extern Arena *session_arena;
     session_arena = arena_new(1024 * 1024 * 4);
     setvbuf(stdout, NULL, _IONBF, 0); /* keep output if a sanitizer aborts */
+#ifdef _WIN32
+    /* The tests make temporary files under /tmp: on Windows that is \tmp on
+       the current drive, which may not exist yet. */
+    mkdir("/tmp", 0700);
+#endif
 
     printf("\n" ANSI_BOLD "═══ Forge C Core Test Suite ═══" ANSI_RESET "\n\n");
 

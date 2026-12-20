@@ -54,7 +54,7 @@ static bool swap_dir(char *out, size_t cap) {
     if (g_dir_override[0])
         return snprintf(out, cap, "%s", g_dir_override) < (int)cap;
     const char *xdg = getenv("XDG_CACHE_HOME");
-    if (xdg && xdg[0] == '/')
+    if (xdg && forge_path_is_abs(xdg))
         return snprintf(out, cap, "%s/forge/swap", xdg) < (int)cap;
     const char *home = getenv("HOME");
     if (!home || !home[0]) return false;
