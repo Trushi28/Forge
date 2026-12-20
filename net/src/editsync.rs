@@ -19,7 +19,11 @@
 //!
 //! Positions are bytes at character boundaries. Remote edits are one
 //! character each; editor edits can be longer. Ties between two inserts at the
-//! same spot go to the remote edit first.
+//! same spot go to the editor's edit first: the CRDT puts a new character
+//! straight after the visible one before it, ahead of anything concurrent
+//! there, so this is the order the document ends up in. Putting the remote
+//! edit first would move the editor's character to after it, splitting a word
+//! being typed (two people typing "A>" and "B>" at once gave "AB>>").
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Edit {
@@ -147,7 +151,7 @@ impl EditorSync {
         let mut e = edit;
         let mut rebased: Vec<(u64, Edit)> = Vec::with_capacity(self.unapplied.len());
         for (id, u) in std::mem::take(&mut self.unapplied) {
-            let (u_after, e_after) = transform_lists(vec![u], e, true);
+            let (u_after, e_after) = transform_lists(vec![u], e, false);
             e = e_after;
             // A remote edit that gets split keeps one id for all its pieces, so
             // ids never go backwards and "applied up to id N" stays meaningful.

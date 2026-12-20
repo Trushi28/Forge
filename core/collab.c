@@ -237,7 +237,10 @@ void collab_apply_remote(int pos, bool is_insert, int text_len, const char *text
   size_t cur = buffer_get_offset(b, *cx, *cy);
   if (is_insert) {
     buffer_insert(b, (size_t)pos, text, len);
-    if ((size_t)pos <= cur) cur += len;
+    /* Text inserted right at the cursor goes after it: our next character
+       follows our previous one in the CRDT, ahead of anything concurrent
+       there, so moving past theirs would split the word being typed. */
+    if ((size_t)pos < cur) cur += len;
   } else {
     buffer_delete(b, (size_t)pos, len);
     if ((size_t)pos < cur) cur -= cur - (size_t)pos < len ? cur - (size_t)pos : len;
