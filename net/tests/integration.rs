@@ -8,7 +8,7 @@
 
 use forge_net::crdt::CollabDoc;
 use forge_net::collab::{CollabManager, CollabSession, SessionState};
-use forge_net::guild::{GuildPeer, GuildState};
+use forge_net::guild::{GuildPeer, GuildState, PingDetail};
 use forge_net::ipc::{IncomingMsg, OutgoingMsg};
 use std::time::SystemTime;
 
@@ -120,6 +120,7 @@ fn make_peer(handle: &str) -> GuildPeer {
         current_file: String::new(),
         online: true,
         last_heard: SystemTime::now(),
+        away: false,
     }
 }
 
@@ -338,8 +339,8 @@ fn test_guild_shared_files() {
 #[test]
 fn test_guild_pings() {
     let mut gs = GuildState::new();
-    gs.add_ping("alice".to_string(), "main.c".to_string(), 42, String::new());
-    gs.add_ping("bob".to_string(), "test.rs".to_string(), 10, String::new());
+    gs.add_ping("alice".to_string(), "main.c".to_string(), 42, PingDetail::default());
+    gs.add_ping("bob".to_string(), "test.rs".to_string(), 10, PingDetail::default());
 
     assert_eq!(gs.pending_pings.len(), 2);
 
@@ -774,7 +775,7 @@ async fn test_two_daemons_relay_edits_cursor_presence_and_end() {
 
     // presence: alice's first message brings her online on bob's side
     alice
-        .send_to_handle("bob", PeerMsg::Presence { from: "alice".into(), guild: "test-guild".into(), file: "f.txt".into() })
+        .send_to_handle("bob", PeerMsg::Presence { from: "alice".into(), guild: "test-guild".into(), file: "f.txt".into(), away: false })
         .await
         .unwrap();
     let ev = next_event(&mut bob_rx, |e| matches!(e, OutgoingMsg::PeerOnline { .. })).await;
@@ -786,7 +787,7 @@ async fn test_two_daemons_relay_edits_cursor_presence_and_end() {
         .expect("reply to a peer known only from its heartbeat");
     next_event(&mut alice_rx, |e| matches!(e, OutgoingMsg::ChatRecv { .. })).await;
     // alice must know bob as well to invite him
-    bob.send_to_handle("alice", PeerMsg::Presence { from: "bob".into(), guild: "test-guild".into(), file: String::new() })
+    bob.send_to_handle("alice", PeerMsg::Presence { from: "bob".into(), guild: "test-guild".into(), file: String::new(), away: false })
         .await
         .unwrap();
     next_event(&mut alice_rx, |e| matches!(e, OutgoingMsg::PeerOnline { .. })).await;

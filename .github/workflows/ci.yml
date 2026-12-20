@@ -72,6 +72,10 @@ jobs:
     - name: Run sanitizer tests (buffer fuzz, IPC, LSP JSON, palette)
       run: make fuzz
 
+    # The non-Linux code paths (macOS, BSD), built and tested here as well.
+    - name: Run tests on the portable code paths
+      run: make portable-test WITH_GIT=1
+
     - name: Startup benchmark (informational)
       run: make bench || true
 
@@ -137,3 +141,36 @@ jobs:
 
     - name: Run tests without libgit2
       run: make test
+
+  # ── macOS ───────────────────────────────────────────────────
+  # No Bubblewrap here, so worker plugins stay off and the sandbox tests
+  # print SKIP; everything else must pass. The co-editing e2e reads /proc to
+  # find its daemons, so it runs on Linux only.
+  macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install deps
+      run: brew install pkg-config libgit2 utf8proc tree-sitter
+
+    - name: Build
+      run: make -j"$(sysctl -n hw.ncpu)"
+
+    - name: Run C core tests
+      run: make test
+
+    - name: Run sanitizer tests
+      run: make fuzz
+
+    - name: Build plugins
+      run: make plugins
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Build and test forge-net
+      run: cd net && cargo build && cargo test
+
+    - name: Smoke test
+      run: ./forge --version

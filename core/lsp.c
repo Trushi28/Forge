@@ -481,9 +481,9 @@ static void lsp_send_raw(LSPClient *c, const char *json, int json_len) {
     }
 }
 
-static void lsp_send_request(LSPClient *c, const char *method,
-                             const char *params_json, int params_len,
-                             LSPResponseType resp_type) {
+static int lsp_send_request(LSPClient *c, const char *method,
+                            const char *params_json, int params_len,
+                            LSPResponseType resp_type) {
     int id = c->next_id++;
 
     JsonWriter w;
@@ -506,6 +506,7 @@ static void lsp_send_request(LSPClient *c, const char *method,
         c->pending[c->pending_count].type = resp_type;
         c->pending_count++;
     }
+    return id;
 }
 
 static void lsp_send_notification(LSPClient *c, const char *method,
@@ -834,7 +835,7 @@ LSPClient *lsp_start(const char *server_cmd, const char *root_path) {
       jw_obj_end(&w); jw_str_raw(&w, ",");
       jw_key(&w, "workspace");
       jw_str_raw(&w, "{\"applyEdit\":true,\"workspaceEdit\":{\"documentChanges\":true},"
-                     "\"configuration\":true},");
+                     "\"configuration\":true,\"symbol\":{}},");
     jw_obj_end(&w); jw_str_raw(&w, ",");
     jw_obj_end(&w);
 
@@ -853,6 +854,9 @@ static void lsp_client_free_results(LSPClient *c) {
     lsp_workspace_edit_free(&c->rename_edit);
     lsp_workspace_edit_free(&c->format_edit);
     lsp_workspace_edit_free(&c->apply_edit);
+    free(c->wsymbols);
+    c->wsymbols = NULL;
+    c->wsymbol_count = 0;
     for (int i = 0; i < c->action_count; i++) {
         lsp_workspace_edit_free(&c->actions[i].edit);
         free(c->actions[i].command_json);
@@ -1140,6 +1144,52 @@ void lsp_request_document_symbols(LSPClient *c, const char *uri) {
     c->symbols_ready = false;
     lsp_send_request(c, "textDocument/documentSymbol", w.buf, w.len, LSP_RESP_SYMBOLS);
     jw_free(&w);
+}
+
+void lsp_request_workspace_symbols(LSPClient *c, const char *query) {
+    if (!c || !c->running || !c->initialized) return;
+    JsonWriter w;
+    jw_init(&w);
+    jw_obj_start(&w);
+    jw_key(&w, "query"); jw_string(&w, query ? query : "");
+    jw_obj_end(&w);
+    c->wsymbols_ready = false;
+    c->wsymbols_request = lsp_send_request(c, "workspace/symbol", w.buf, w.len,
+                                           LSP_RESP_WORKSPACE_SYMBOLS);
+    jw_free(&w);
+}
+
+static bool read_range(JValue *range, int *sl, int *sc, int *el, int *ec);
+
+/* SymbolInformation[] (location with a range) or WorkspaceSymbol[] (the
+   location may be just a uri). */
+static void parse_workspace_symbols(LSPClient *c, JValue *arr) {
+    c->wsymbol_count = 0;
+    if (!arr || arr->type != JV_ARRAY) return;
+    if (!c->wsymbols) {
+        c->wsymbols = calloc(LSP_MAX_WSYMBOLS, sizeof(*c->wsymbols));
+        if (!c->wsymbols) return;
+    }
+    for (int i = 0; i < arr->arr.count && c->wsymbol_count < LSP_MAX_WSYMBOLS; i++) {
+        JValue *s = arr->arr.items[i];
+        if (!s || s->type != JV_OBJECT) continue;
+        JValue *loc = jv_get(s, "location");
+        const char *uri = loc ? jv_str(jv_get(loc, "uri")) : "";
+        const char *name = jv_str(jv_get(s, "name"));
+        if (!name[0] || !uri[0] || strlen(uri) >= LSP_MAX_URI) continue;
+        LSPWorkspaceSymbol *ws = &c->wsymbols[c->wsymbol_count];
+        memset(ws, 0, sizeof(*ws));
+        snprintf(ws->name, sizeof(ws->name), "%s", name);
+        snprintf(ws->container, sizeof(ws->container), "%s", jv_str(jv_get(s, "containerName")));
+        snprintf(ws->uri, sizeof(ws->uri), "%s", uri);
+        ws->kind = jv_int(jv_get(s, "kind"));
+        int sl = 0, sc = 0, el, ec;
+        JValue *range = jv_get(loc, "range");
+        if (range) read_range(range, &sl, &sc, &el, &ec);
+        ws->line = sl < 0 ? 0 : sl;
+        ws->col = sc < 0 ? 0 : sc;
+        c->wsymbol_count++;
+    }
 }
 
 void lsp_execute_command(LSPClient *c, const char *command_json) {
@@ -1474,6 +1524,7 @@ static void handle_initialize_result(LSPClient *c, JValue *result) {
     c->caps.formatting = jv_truthy(jv_get(caps, "documentFormattingProvider"));
     c->caps.code_actions = jv_truthy(jv_get(caps, "codeActionProvider"));
     c->caps.document_symbols = jv_truthy(jv_get(caps, "documentSymbolProvider"));
+    c->caps.workspace_symbols = jv_truthy(jv_get(caps, "workspaceSymbolProvider"));
     JValue *sh = jv_get(caps, "signatureHelpProvider");
     c->caps.signature_help = sh && sh->type == JV_OBJECT;
     JValue *tc = sh ? jv_get(sh, "triggerCharacters") : NULL;
@@ -1828,6 +1879,12 @@ static void handle_message(LSPClient *c, const char *json, int json_len) {
                 c->symbol_count = 0;
                 add_symbols(c, result, 0);
                 c->symbols_ready = true;
+                break;
+            case LSP_RESP_WORKSPACE_SYMBOLS:
+                /* A reply to an older query (the user kept typing) is dropped. */
+                if (id != c->wsymbols_request) break;
+                parse_workspace_symbols(c, result);
+                c->wsymbols_ready = true;
                 break;
             case LSP_RESP_COMPLETION:
                 handle_completion_response(c, result);

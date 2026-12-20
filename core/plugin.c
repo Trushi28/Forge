@@ -1,4 +1,5 @@
 #include "plugin.h"
+#include "compat.h"
 #include "forge_api.h"
 #include "buffer.h"
 #include "render.h"
@@ -160,7 +161,10 @@ static bool mkdir_parents(const char *path) {
     return stat(temp, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-static bool build_worker_c(const char *source) {
+/* Compile a worker. With no output path it goes to the user plugin folder
+   as <name>.forge-plugin (a loose, unmanaged worker); with one, it goes
+   there instead, e.g. next to a forge-plugin.toml for `forge plugin install`. */
+static bool build_worker_c(const char *source, const char *output) {
     if (!source || !*source) return false;
     const char *base = strrchr(source, '/');
     base = base ? base + 1 : source;
@@ -170,13 +174,24 @@ static bool build_worker_c(const char *source) {
         return false;
     }
     char dir[1024], target[1024], temp[1024];
-    if (!plugin_user_dir(dir, sizeof(dir)) || !mkdir_parents(dir)) {
-        fprintf(stderr, "forge: cannot create plugin directory\n");
-        return false;
-    }
-    int n = snprintf(target, sizeof(target), "%s/%.*s.forge-plugin",
+    int n;
+    if (output && *output) {
+        n = snprintf(target, sizeof(target), "%s", output);
+        if (n < 0 || (size_t)n >= sizeof(target)) return false;
+        snprintf(dir, sizeof(dir), "%s", target);
+        char *slash = strrchr(dir, '/');
+        if (slash == dir) dir[1] = '\0';
+        else if (slash) *slash = '\0';
+        else snprintf(dir, sizeof(dir), ".");
+    } else {
+        if (!plugin_user_dir(dir, sizeof(dir)) || !mkdir_parents(dir)) {
+            fprintf(stderr, "forge: cannot create plugin directory\n");
+            return false;
+        }
+        n = snprintf(target, sizeof(target), "%s/%.*s.forge-plugin",
                      dir, (int)(base_len - 2), base);
-    if (n < 0 || (size_t)n >= sizeof(target)) return false;
+        if (n < 0 || (size_t)n >= sizeof(target)) return false;
+    }
     n = snprintf(temp, sizeof(temp), "%s/.plugin-build-XXXXXX", dir);
     if (n < 0 || (size_t)n >= sizeof(temp)) return false;
     int tmpfd = mkstemp(temp);
@@ -215,8 +230,8 @@ static bool build_worker_c(const char *source) {
 }
 
 int plugin_cli(int argc, char **argv) {
-    if (argc == 3 && strcmp(argv[1], "build") == 0)
-        return build_worker_c(argv[2]) ? 0 : 1;
+    if ((argc == 3 || argc == 4) && strcmp(argv[1], "build") == 0)
+        return build_worker_c(argv[2], argc == 4 ? argv[3] : NULL) ? 0 : 1;
     return pluginmgr_cli(argc, argv);
 }
 
@@ -225,13 +240,19 @@ static void worker_close(PluginWorker *worker, bool terminate) {
     if (worker->input_fd >= 0) close(worker->input_fd);
     if (worker->output_fd >= 0) close(worker->output_fd);
     worker->input_fd = worker->output_fd = -1;
+    worker->exit_status = -1;
     if (terminate && worker->pid > 0) {
-        if (kill(worker->pid, SIGTERM) == 0) {
-            int status;
-            if (waitpid(worker->pid, &status, WNOHANG) == 0) {
+        int status;
+        /* Already gone (a zombie): keep how it ended. Otherwise stop it. */
+        if (waitpid(worker->pid, &status, WNOHANG) == worker->pid) {
+            worker->exit_status = status;
+        } else if (kill(worker->pid, SIGTERM) == 0) {
+            usleep(1000);
+            if (waitpid(worker->pid, &status, WNOHANG) != worker->pid) {
                 kill(worker->pid, SIGKILL);
                 while (waitpid(worker->pid, &status, 0) < 0 && errno == EINTR) {}
             }
+            worker->exit_status = status;
         }
     }
     worker->running = false;
@@ -261,6 +282,7 @@ static bool json_escape(const char *src, char *dst, size_t cap, size_t *used) {
 }
 
 static bool worker_write_line(PluginWorker *worker, const char *line, size_t len);
+static void worker_crashed(PluginWorker *worker, bool terminate);
 
 static unsigned long g_input_seq;
 void plugin_note_input(void) { g_input_seq++; }
@@ -404,7 +426,7 @@ static bool worker_write_line(PluginWorker *worker, const char *line, size_t len
     ssize_t written = write(worker->input_fd, line, len);
     if (written == (ssize_t)len) return true;
     if (written >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-        worker_close(worker, true);
+        worker_crashed(worker, true);
     return false;
 }
 
@@ -583,7 +605,7 @@ static void worker_read_available(PluginWorker *worker) {
         if (got < 0 && errno == EINTR) continue;
         if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (got <= 0) {
-            worker_close(worker, true);
+            worker_crashed(worker, true);
             return;
         }
         budget -= (size_t)got;
@@ -593,7 +615,7 @@ static void worker_read_available(PluginWorker *worker) {
                 worker->read_buffer[worker->read_len] = '\0';
                 if (worker->read_len && !worker_handle_line(worker, worker->read_buffer)) {
                     fprintf(stderr, "forge: invalid worker response from %s\n", worker->name);
-                    worker_close(worker, true);
+                    worker_crashed(worker, true);
                     return;
                 }
                 worker->read_len = 0;
@@ -601,16 +623,20 @@ static void worker_read_available(PluginWorker *worker) {
                 worker->read_buffer[worker->read_len++] = c;
             } else {
                 fprintf(stderr, "forge: worker response too large: %s\n", worker->name);
-                worker_close(worker, true);
+                worker_crashed(worker, true);
                 return;
             }
         }
         if (budget == 0) break;
     }
-    int status;
+    int status = 0;
+    pid_t worker_pid_before_close = worker->pid;
     pid_t result = waitpid(worker->pid, &status, WNOHANG);
-    if (result == worker->pid || (result < 0 && errno == ECHILD))
+    if (result == worker->pid || (result < 0 && errno == ECHILD)) {
         worker_close(worker, false);
+        worker->exit_status = result == worker_pid_before_close ? status : -1;
+        worker_crashed(worker, false);
+    }
 }
 
 void plugin_set_editor_context(EditorContext *ctx) {
@@ -664,6 +690,11 @@ static bool expand_file_token(const char *command, const char *filepath,
 }
 
 void plugin_run_hook(const char *command, const char *filepath) {
+    plugin_run_hook_env(command, filepath, NULL, NULL);
+}
+
+void plugin_run_hook_env(const char *command, const char *filepath, const char *cwd,
+                         const char *const *env) {
     if (!command || command[0] == '\0') return;
     char expanded[4096];
     if (!expand_file_token(command, filepath, expanded, sizeof(expanded))) return;
@@ -673,6 +704,17 @@ void plugin_run_hook(const char *command, const char *filepath) {
     if (pid == 0) {
         /* Child process */
         setsid();  /* detach from terminal */
+        if (cwd && cwd[0] && chdir(cwd) != 0) _exit(127);
+        for (int i = 0; env && env[i]; i++) {
+            const char *eq = strchr(env[i], '=');
+            if (!eq || eq == env[i]) continue;
+            char name[64];
+            size_t n = (size_t)(eq - env[i]);
+            if (n >= sizeof(name)) continue;
+            memcpy(name, env[i], n);
+            name[n] = '\0';
+            setenv(name, eq + 1, 1);
+        }
 
         /* Redirect stdout/stderr to /dev/null */
         freopen("/dev/null", "w", stdout);
@@ -708,25 +750,82 @@ void plugin_host_init(PluginHost *ph) {
     }
 }
 
+static int g_restart_base_ms = 1000;
+void plugin_set_restart_delay_ms(int ms) { g_restart_base_ms = ms > 0 ? ms : 1000; }
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void worker_tell(const char *fmt, const char *name) {
+    if (g_editor_ctx && g_editor_ctx->render) {
+        render_set_status(g_editor_ctx->render, fmt, name);
+        g_editor_ctx->render->full_redraw = true;
+    }
+    fprintf(stderr, "forge: ");
+    fprintf(stderr, fmt, name);
+    fputc('\n', stderr);
+}
+
+/* The worker ended on its own (or broke the protocol). A clean exit(0) is a
+   worker that chose to stop; anything else is restarted with a growing delay,
+   at most three times a minute. */
+static void worker_crashed(PluginWorker *worker, bool terminate) {
+    worker_close(worker, terminate);
+    int st = worker->exit_status;
+    if (st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+        worker->crashed = false;
+        return;
+    }
+    long long now = now_ms();
+    int recent = 0;
+    for (int i = 0; i < 3; i++)
+        if (worker->restarts_ms[i] && now - worker->restarts_ms[i] < 60000) recent++;
+    if (recent >= 3) {
+        worker->crashed = false;
+        worker->disabled = true;
+        worker_tell("Plugin %s keeps crashing; it is off until plugins are reloaded", worker->name);
+        return;
+    }
+    worker->crashed = true;
+    worker->restart_due_ms = now + ((long long)g_restart_base_ms << recent);   /* 1 s, 2 s, 4 s */
+    worker_tell("Plugin %s stopped unexpectedly; restarting it", worker->name);
+}
+
 static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
                             unsigned perms, bool managed) {
-    if (!ph || ph->worker_count >= PLUGIN_MAX_WORKERS || !path) return false;
-    for (int i = 0; i < ph->worker_count; i++)
-        if (ph->workers[i].running && strcmp(ph->workers[i].path, path) == 0)
-            return true;
+    if (!ph || !path) return false;
+    /* A slot for this path is reused (it keeps its restart history). */
+    int slot = -1;
+    for (int i = 0; i < ph->worker_count; i++) {
+        if (strcmp(ph->workers[i].path, path) != 0) continue;
+        if (ph->workers[i].running) return true;
+        slot = i;
+    }
+    if (slot < 0 && ph->worker_count >= PLUGIN_MAX_WORKERS) return false;
     struct stat st;
     if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || access(path, X_OK) != 0)
         return false;
     if (!plugin_worker_sandbox_available()) {
-        fprintf(stderr, "forge: worker %s refused: Bubblewrap sandbox unavailable\n", path);
+        static bool told;           /* once per run, not once per plugin or reload */
+        if (!told) {
+            told = true;
+#ifdef __linux__
+            worker_tell("Worker plugins not started: they need Bubblewrap (bwrap) and user namespaces%s", "");
+#else
+            worker_tell("Worker plugins not started: their sandbox (Bubblewrap) is Linux-only for now%s", "");
+#endif
+        }
         return false;
     }
     char resolved_path[PATH_MAX];
     if (!realpath(path, resolved_path)) return false;
 
     int to_child[2], from_child[2];
-    if (pipe2(to_child, O_CLOEXEC) != 0) return false;
-    if (pipe2(from_child, O_CLOEXEC) != 0) {
+    if (forge_pipe_cloexec(to_child) != 0) return false;
+    if (forge_pipe_cloexec(from_child) != 0) {
         close(to_child[0]); close(to_child[1]); return false;
     }
     static SandboxArgs worker_args;
@@ -768,8 +867,12 @@ static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
         return false;
     }
 
-    PluginWorker *worker = &ph->workers[ph->worker_count++];
+    PluginWorker *worker = slot >= 0 ? &ph->workers[slot] : &ph->workers[ph->worker_count++];
+    long long history[3] = {0, 0, 0};
+    if (slot >= 0) memcpy(history, worker->restarts_ms, sizeof(history));
     memset(worker, 0, sizeof(*worker));
+    memcpy(worker->restarts_ms, history, sizeof(history));
+    worker->exit_status = -1;
     snprintf(worker->path, sizeof(worker->path), "%s", path);
     const char *base = strrchr(path, '/');
     snprintf(worker->name, sizeof(worker->name), "%s", name ? name : (base ? base + 1 : path));
@@ -790,6 +893,7 @@ static bool worker_start(PluginHost *ph, const char *path) {
 
 int plugin_workers_load_dir(PluginHost *ph, const char *dir) {
     if (!ph || !ph->initialized || !dir) return 0;
+    /* Reloading forgets crashes: disabled workers get a fresh start. */
     for (int i = 0; i < ph->worker_count;) {
         if (ph->workers[i].running) { i++; continue; }
         ph->workers[i] = ph->workers[--ph->worker_count];
@@ -830,11 +934,34 @@ void plugin_workers_poll(PluginHost *ph) {
     if (!ph || !ph->initialized) return;
     for (int i = 0; i < ph->worker_count; i++)
         if (ph->workers[i].running) worker_read_available(&ph->workers[i]);
+    long long now = now_ms();
+    for (int i = 0; i < ph->worker_count; i++) {
+        PluginWorker *w = &ph->workers[i];
+        if (w->running || !w->crashed || w->disabled || now < w->restart_due_ms) continue;
+        char path[sizeof(w->path)], name[sizeof(w->name)];
+        snprintf(path, sizeof(path), "%s", w->path);
+        snprintf(name, sizeof(name), "%s", w->name);
+        unsigned perms = w->perms;
+        bool managed = w->managed;
+        /* Remember this restart; the oldest of the three drops out. */
+        memmove(&w->restarts_ms[1], &w->restarts_ms[0], 2 * sizeof(w->restarts_ms[0]));
+        w->restarts_ms[0] = now;
+        w->crashed = false;
+        if (!worker_start_as(ph, path, name, perms, managed)) {
+            w->disabled = true;
+            worker_tell("Plugin %s could not be restarted", name);
+        }
+    }
 }
 
+/* Drop slots of workers that are gone for good; a crashed worker waiting
+   for its restart keeps its slot. */
 static void workers_compact(PluginHost *ph) {
     for (int i = 0; i < ph->worker_count;) {
-        if (ph->workers[i].running) { i++; continue; }
+        if (ph->workers[i].running || (ph->workers[i].crashed && !ph->workers[i].disabled)) {
+            i++;
+            continue;
+        }
         ph->workers[i] = ph->workers[--ph->worker_count];
         memset(&ph->workers[ph->worker_count], 0, sizeof(ph->workers[0]));
     }
@@ -849,7 +976,7 @@ int plugin_workers_reconcile(PluginHost *ph, const char *dir, int slot) {
     snprintf(slash, sizeof(state) - (size_t)(slash - state), "/plugins.toml");
     struct stat st;
     long s = 0, ns = 0;
-    if (stat(state, &st) == 0) { s = (long)st.st_mtim.tv_sec; ns = (long)st.st_mtim.tv_nsec; }
+    if (stat(state, &st) == 0) { s = (long)FORGE_ST_MTIM(st).tv_sec; ns = (long)FORGE_ST_MTIM(st).tv_nsec; }
     if (s == ph->state_stamp[slot][0] && ns == ph->state_stamp[slot][1]) return 0;
     ph->state_stamp[slot][0] = s;
     ph->state_stamp[slot][1] = ns;
@@ -859,12 +986,13 @@ int plugin_workers_reconcile(PluginHost *ph, const char *dir, int slot) {
     int changed = 0;
     for (int i = 0; i < ph->worker_count; i++) {
         PluginWorker *w = &ph->workers[i];
-        if (!w->running || !w->managed) continue;
+        if (!w->managed || (!w->running && !w->crashed)) continue;
         bool keep = false;
         for (int k = 0; k < n && !keep; k++)
             keep = strcmp(want[k].entry_path, w->path) == 0;
         if (!keep && strncmp(w->path, dir, strlen(dir)) == 0) {
             worker_close(w, true);
+            w->crashed = false;          /* disabled while waiting to restart: stay off */
             changed++;
         }
     }

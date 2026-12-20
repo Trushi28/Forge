@@ -14,6 +14,10 @@ struct RenderState;
 /* Execute a shell hook command. $FILE is replaced with filepath.
    Non-blocking: fires and forgets. */
 void plugin_run_hook(const char *command, const char *filepath);
+/* The same, run in `cwd` (NULL: the editor's) with extra "NAME=value"
+   variables (NULL-terminated list, or NULL). */
+void plugin_run_hook_env(const char *command, const char *filepath, const char *cwd,
+                         const char *const *env);
 /* Run a command (with $FILE expanded and quoted) and wait for it, killing it
    after timeout_ms. Returns its exit status, -1 on spawn failure, -2 on
    timeout. The first part of its stderr is copied into err. */
@@ -53,6 +57,8 @@ typedef struct {
 
 /* Set the editor context. Must be called before plugins fire events. */
 void plugin_set_editor_context(EditorContext *ctx);
+/* First restart delay after a worker crash (default 1000 ms; tests shorten it). */
+void plugin_set_restart_delay_ms(int ms);
 
 /* ── Loaded plugin info ─────────────────────────────────────── */
 
@@ -85,6 +91,13 @@ typedef struct {
     unsigned perms;            /* PLUGIN_PERM_* from its manifest; all for a loose worker */
     bool   managed;            /* started from an installed, enabled manifest */
     unsigned denied_notice;    /* permissions already reported to the user */
+    /* Restart after a crash: after 1 s, 2 s, 4 s; a fourth crash within a
+       minute of the first restart turns the worker off until it is reloaded. */
+    int    exit_status;        /* waitpid status of the last exit, -1 if unknown */
+    bool   crashed;            /* ended on its own: waiting to be restarted */
+    bool   disabled;           /* crashed too often: not restarted */
+    long long restart_due_ms;  /* monotonic time of the next restart */
+    long long restarts_ms[3];  /* when the last restarts happened (0 = none) */
 } PluginWorker;
 
 /* ── Plugin host ────────────────────────────────────────────── */

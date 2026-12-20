@@ -127,6 +127,7 @@ pub async fn run_discovery(
                             current_file: String::new(),
                             online: false,
                             last_heard: SystemTime::UNIX_EPOCH,
+                            away: false,
                         };
 
                         {

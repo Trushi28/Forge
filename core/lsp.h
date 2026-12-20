@@ -140,10 +140,23 @@ typedef struct {
     int  depth;         /* nesting level for hierarchical results */
 } LSPSymbol;
 
+/* ── Workspace symbols (palette '#') ────────────────────────── */
+
+#define LSP_MAX_WSYMBOLS 200
+
+typedef struct {
+    char name[128];
+    char container[96];
+    char uri[LSP_MAX_URI];
+    int  kind;
+    int  line, col;     /* start (UTF-16 column); 0,0 if the server sent no range */
+} LSPWorkspaceSymbol;
+
 /* ── Server capabilities (from the initialize result) ───────── */
 
 typedef struct {
     bool rename, formatting, signature_help, code_actions, document_symbols;
+    bool workspace_symbols;
     char signature_triggers[16];   /* e.g. "(," */
 } LSPServerCaps;
 
@@ -161,6 +174,7 @@ typedef enum {
     LSP_RESP_SIGNATURE,
     LSP_RESP_CODE_ACTIONS,
     LSP_RESP_SYMBOLS,
+    LSP_RESP_WORKSPACE_SYMBOLS,
     LSP_RESP_EXECUTE,
     LSP_RESP_SHUTDOWN
 } LSPResponseType;
@@ -252,6 +266,12 @@ typedef struct LSPClient {
     int                 symbol_count;
     bool                symbols_ready;
 
+    /* Workspace symbols: only the reply to the newest request is kept */
+    LSPWorkspaceSymbol *wsymbols;          /* LSP_MAX_WSYMBOLS, allocated on first use */
+    int                 wsymbol_count;
+    int                 wsymbols_request;  /* id of the newest request */
+    bool                wsymbols_ready;
+
     /* workspace/applyEdit request from the server: apply, then answer with
        lsp_reply_apply_edit(). */
     LSPWorkspaceEdit    apply_edit;
@@ -302,6 +322,8 @@ void lsp_request_code_actions(LSPClient *c, const char *uri, int start_line,
                               int start_col, int end_line, int end_col);
 /* Document outline -> symbols / symbols_ready */
 void lsp_request_document_symbols(LSPClient *c, const char *uri);
+/* Symbols in the whole project matching `query` -> wsymbols / wsymbols_ready */
+void lsp_request_workspace_symbols(LSPClient *c, const char *query);
 /* Run a code action's command (workspace/executeCommand). */
 void lsp_execute_command(LSPClient *c, const char *command_json);
 /* Answer the pending workspace/applyEdit request. */

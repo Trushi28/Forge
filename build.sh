@@ -5,7 +5,7 @@
 #   ./build.sh          Build C core only (fastest, no Rust required)
 #   ./build.sh all      Build core + forge-net (requires Rust toolchain)
 #   ./build.sh release  Build optimised release binaries of both
-#   ./build.sh plugins  Build example plugins (.so)
+#   ./build.sh plugins  Build the bundled worker plugins
 #   ./build.sh install  Install to ~/.local/bin
 #   ./build.sh setup    Create ~/.config/forge with defaults
 #   ./build.sh clean    Remove all build artefacts
@@ -33,7 +33,7 @@ detect_libgit2() {
         ok "libgit2 found — git features enabled"
     else
         warn "libgit2 not found — building without git features"
-        warn "  Install for git support: sudo pacman -S libgit2   (Debian/Ubuntu: libgit2-dev, Fedora: libgit2-devel)"
+        warn "  Install for git support: sudo pacman -S libgit2   (Debian/Ubuntu: libgit2-dev, Fedora: libgit2-devel, macOS: brew install pkg-config libgit2)"
     fi
 }
 
@@ -58,8 +58,13 @@ check_deps() {
     }
 
     bold "── Checking build dependencies ─────────────────────"
-    _check "gcc"   gcc   "sudo pacman -S base-devel"
-    _check "make"  make  "sudo pacman -S make"
+    if [ "$(uname -s)" = Darwin ]; then
+        _check "cc"    cc    "xcode-select --install"
+        _check "make"  make  "xcode-select --install"
+    else
+        _check "gcc"   gcc   "sudo pacman -S base-devel   (Debian/Ubuntu: build-essential)"
+        _check "make"  make  "sudo pacman -S make"
+    fi
 
     if [ $missing -ne 0 ]; then
         echo ""
@@ -95,7 +100,7 @@ build_net() {
 build_plugins() {
     log "Building plugins…"
     make plugins
-    ok "Plugins built → build/*.so"
+    ok "Plugins built → build/*.forge-plugin (packages in build/packages/)"
 }
 
 build_core_release() {
@@ -241,7 +246,7 @@ print_usage() {
     echo "  ./build.sh              Build C core only"
     echo "  ./build.sh all          Build core + forge-net"
     echo "  ./build.sh release      Optimised release build"
-    echo "  ./build.sh plugins      Build example plugins (.so)"
+    echo "  ./build.sh plugins      Build the bundled worker plugins"
     echo "  ./build.sh test         Run all tests (C + Rust)"
     echo "  ./build.sh install      Install to ~/.local/bin"
     echo "  ./build.sh setup        Create ~/.config/forge defaults"

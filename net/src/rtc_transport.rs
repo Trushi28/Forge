@@ -408,6 +408,7 @@ async fn data_channel_loop(
                                 from: local_handle,
                                 guild,
                                 file: String::new(),
+                                away: false,
                             })
                             .await;
                     }

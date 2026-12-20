@@ -1,4 +1,5 @@
 #include "pluginmgr.h"
+#include "registry.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -526,7 +527,8 @@ static void print_usage(void) {
         "       forge plugin install <folder>      (folder holds forge-plugin.toml and the worker)\n"
         "       forge plugin enable <name> [--yes]\n"
         "       forge plugin disable <name>\n"
-        "       forge plugin remove <name>\n");
+        "       forge plugin remove <name>\n"
+        "       forge plugin search <term> [--offline]   (the curated list, then GitHub)\n");
 }
 
 static void show_wants(const PluginInfo *pi, FILE *f) {
@@ -553,6 +555,8 @@ int pluginmgr_cli(int argc, char **argv) {
     if (argc < 2 || !default_dir(dir, sizeof(dir))) { print_usage(); return 2; }
     const char *cmd = argv[1];
     char msg[400];
+
+    if (!strcmp(cmd, "search")) return registry_search_cli(argc - 2, argv + 2);
 
     if (!strcmp(cmd, "list") && argc == 2) {
         PluginInfo all[64];

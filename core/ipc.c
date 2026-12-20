@@ -1,4 +1,5 @@
 #include "ipc.h"
+#include "compat.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -46,8 +47,19 @@ void ipc_init(IPCBridge *ipc) {
 bool ipc_connect(IPCBridge *ipc) {
     if (ipc->connected) return true;
 
+#ifdef FORGE_HAVE_SOCK_CLOEXEC
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
+#else
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) { close(fd); return false; }
+#endif
+#ifdef SO_NOSIGPIPE
+    /* macOS and the BSDs have no MSG_NOSIGNAL; this does the same per socket. */
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
@@ -88,7 +100,11 @@ void ipc_disconnect(IPCBridge *ipc) {
 static bool send_all(int fd, const void *buf, size_t len) {
     const char *p = buf;
     while (len > 0) {
+#ifdef FORGE_HAVE_MSG_NOSIGNAL
         ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+#else
+        ssize_t n = send(fd, p, len, 0);   /* SO_NOSIGPIPE, and SIGPIPE is ignored */
+#endif
         if (n > 0) { p += n; len -= (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -194,9 +210,7 @@ static bool exe_exists(const char *p) { return access(p, X_OK) == 0; }
 static void find_net_binary(char *out, size_t sz) {
     const char *env = getenv("FORGE_DIR");
     char exe[1024] = "", dir[1024] = "";
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0) {
-        exe[n] = '\0';
+    if (forge_exe_path(exe, sizeof(exe))) {
         char *slash = strrchr(exe, '/');
         if (slash) { *slash = '\0'; snprintf(dir, sizeof(dir), "%s", exe); }
     }

@@ -43,7 +43,9 @@ def setup():
         os.makedirs(f"{home(u)}/.config/forge", exist_ok=True)
         open(f"{home(u)}/.config/forge/profile.toml", "w").write(
             f'handle = "{u}"\nguild = "e2e"\ncolor = "{COLORS[u]}"\nport = {port}\n')
-        open(f"{home(u)}/.config/forge/config.toml", "w").write(f'[guild]\nhandle = "{u}"\n')
+        # cy goes "away" after 6 s without a key, so the test can see it
+        away = "away_after = 6\n" if u == "cy" else ""
+        open(f"{home(u)}/.config/forge/config.toml", "w").write(f'[guild]\nhandle = "{u}"\n{away}')
     os.makedirs(f"{ROOT}/work", exist_ok=True)
     open(f"{ROOT}/work/doc.txt", "w").write("héllo wörld\nsecond line\nthird line\n")
 
@@ -161,6 +163,36 @@ def main():
         tm("set-option", "-t", u, "remain-on-exit", "on")   # keep a dead pane readable
     time.sleep(5)   # let presence settle
 
+    # ann pings only bob from line 2; bob jumps there with Alt+Enter
+    keys("ann", "Down")
+    cmd("ann", ":ping bob")
+    check(wait_for("bob", "ann pinged you") and "[Jump]" in screen("bob"),
+          "bob gets ann's ping in a box")
+    check("second line" in screen("bob") and "> " in screen("bob"),
+          "the ping box shows the lines around ann's cursor")
+    check("pinged you" not in screen("cy"), "a ping to bob does not reach cy")
+    check("[Jump]" not in screen("ann"), "ann does not get her own ping back")
+    keys("bob", "M-Enter")
+    time.sleep(1)
+    check("[Jump]" not in screen("bob") and "doc.txt" in screen("bob"),
+          "Jump opens the pinged file in bob's editor")
+    keys("ann", "Up")
+
+    # ann shares doc.txt; bob sees it in the Guild panel and grabs it with Enter
+    cmd("ann", ":share")
+    time.sleep(1)
+    keys("bob", "C-g")
+    check(wait_for("bob", "Shared files") and "@ann" in screen("bob"),
+          "bob's Guild panel lists the file ann shared")
+    keys("bob", "F6")
+    time.sleep(0.3)
+    keys("bob", "Enter")
+    check(wait_for("bob", "Grabbed: doc.txt from ann"), "Enter in the panel grabs the shared file")
+    keys("bob", "Escape")
+    time.sleep(0.3)   # Esc straight followed by Ctrl+G would read as one Alt sequence
+    keys("bob", "C-g")
+    time.sleep(0.3)
+
     cmd("ann", ":collab bob")
     check(wait_for("bob", "ann invites you"), "bob sees ann's invitation")
     cmd("bob", ":collab_accept")
@@ -208,6 +240,14 @@ def main():
     keys("cy", "-l", "Q")
     time.sleep(1)
     check("Q" not in screen("ann"), "after the host ends it, cy's typing no longer reaches ann")
+
+    # cy has not pressed a key for a while: ann's Guild panel shows cy as away
+    time.sleep(9)
+    keys("ann", "C-g")
+    check(wait_for("ann", "@cy away", t=12), "ann sees cy as away after cy's idle time")
+    keys("cy", "-l", "x")
+    # (within cy's 6 s, before cy is idle long enough to be away again)
+    check(wait_for("ann", "\u25cf @cy", t=5), "cy pressing a key brings cy back")
 
 
 def diagnostics():

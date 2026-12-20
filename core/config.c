@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <pwd.h>
@@ -14,6 +15,7 @@
 
 void config_default(ForgeConfig *cfg) {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->leader_timeout = 1000;
 
     /* [editor] */
     cfg->tab_width        = 4;
@@ -40,6 +42,7 @@ void config_default(ForgeConfig *cfg) {
     strncpy(cfg->guild_name,   "",     sizeof(cfg->guild_name) - 1);
     strncpy(cfg->guild_color,  "cyan", sizeof(cfg->guild_color) - 1);
     cfg->guild_announce_lan = true;
+    cfg->guild_away_after = 600;
 
     /* [lang.c] */
     /* Formatters the editor offered before [lang.*] became generic. */
@@ -288,6 +291,46 @@ static void add_keybinding(ForgeConfig *cfg, const char *raw_key, const char *co
     }
     name[n] = '\0';
     char err[160];
+    if (!strcasecmp(name, "leader_timeout")) {
+        int ms = atoi(command);
+        if (ms >= 200 && ms <= 10000) cfg->leader_timeout = ms;
+        else if (!cfg->load_warning[0])
+            snprintf(cfg->load_warning, sizeof(cfg->load_warning),
+                     "[keys] leader_timeout: use 200 to 10000 (milliseconds)");
+        return;
+    }
+    if (!strcasecmp(name, "leader")) {
+        int lk = input_parse_key_name(command, err, sizeof(err));
+        if (lk) cfg->leader_key = lk;
+        else if (!cfg->load_warning[0])
+            snprintf(cfg->load_warning, sizeof(cfg->load_warning), "[keys] leader: %s", err);
+        return;
+    }
+    if (!strncasecmp(name, "leader+", 7)) {
+        /* After the leader any key counts, plain letters included. */
+        const char *rest = name + 7;
+        int ck = 0;
+        if (rest[0] && !rest[1] && (unsigned char)rest[0] >= 33 && (unsigned char)rest[0] <= 126)
+            ck = (unsigned char)rest[0];
+        else
+            ck = input_parse_key_name(rest, err, sizeof(err));
+        if (!ck) {
+            if (!cfg->load_warning[0])
+                snprintf(cfg->load_warning, sizeof(cfg->load_warning), "[keys] %s", err);
+            return;
+        }
+        int ls = -1;
+        for (int i = 0; i < cfg->leader_count; i++)
+            if (cfg->leader_keys[i].key == ck) ls = i;
+        if (ls < 0) {
+            if (cfg->leader_count >= FORGE_MAX_KEYBINDS) return;
+            ls = cfg->leader_count++;
+        }
+        cfg->leader_keys[ls].key = ck;
+        set_string(cfg->leader_keys[ls].name, sizeof(cfg->leader_keys[ls].name), name);
+        set_string(cfg->leader_keys[ls].command, sizeof(cfg->leader_keys[ls].command), command);
+        return;
+    }
     int key = input_parse_key_name(name, err, sizeof(err));
     if (!key) {
         if (!cfg->load_warning[0])
@@ -399,6 +442,10 @@ static void apply_setting(ForgeConfig *cfg, const char *section,
             set_string(cfg->guild_color, sizeof(cfg->guild_color), val);
         else if (strcmp(key, "announce_lan") == 0)
             cfg->guild_announce_lan = parse_bool(val);
+        else if (strcmp(key, "away_after") == 0) {
+            int secs = atoi(val);
+            if (secs >= 0 && secs <= 7 * 24 * 3600) cfg->guild_away_after = secs;
+        }
     }
     else if (strcmp(section, "plugins") == 0) {
         if (strcmp(key, "allow_workers") == 0)
@@ -422,6 +469,8 @@ static void apply_setting(ForgeConfig *cfg, const char *section,
             set_string(cfg->hook_on_open, sizeof(cfg->hook_on_open), val);
         else if (strcmp(key, "on_close") == 0)
             set_string(cfg->hook_on_close, sizeof(cfg->hook_on_close), val);
+        else if (strcmp(key, "on_git_commit") == 0)
+            set_string(cfg->hook_on_git_commit, sizeof(cfg->hook_on_git_commit), val);
     }
     /* [lang.<id>] — any language id from lang.c */
     else if (strncmp(section, "lang.", 5) == 0 && section[5]) {
@@ -609,6 +658,13 @@ bool config_poll_reload(ForgeConfig *cfg) {
 
 const char *config_default_path(void) {
     static char path[FORGE_MAX_PATH];
+    /* Same rule as the profile, plugins and forge-net: an absolute
+       $XDG_CONFIG_HOME wins, otherwise ~/.config. */
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0] == '/') {
+        snprintf(path, sizeof(path), "%s/forge/config.toml", xdg);
+        return path;
+    }
     const char *home = getenv("HOME");
     if (!home) {
         struct passwd *pw = getpwuid(getuid());

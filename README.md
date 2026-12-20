@@ -25,8 +25,10 @@ make                 # builds ./forge (libgit2 auto-detected; WITH_GIT=0/1 to fo
 ./forge --help
 
 make net             # builds forge-net (needs cargo)
-make plugins         # builds the example .so plugins
+make plugins         # builds the bundled worker plugins
 ```
+
+**macOS.** Install the Xcode command line tools (`xcode-select --install`), then `brew install pkg-config libgit2 utf8proc tree-sitter` for the optional libraries, and run `make` as above. Everything works except worker plugins: their sandbox is Bubblewrap, which is Linux-only, so Forge does not start them (the status bar says so). ForgeScript, hooks, LSP, Git and Guild work as on Linux, and config edits are picked up within a second by polling instead of inotify. The clipboard uses `pbcopy`/`pbpaste`. Native `.so` plugins need `-undefined dynamic_lookup` when you build them. macOS is built and tested in CI but has had less use than Linux.
 
 When `tree-sitter` and `tree-sitter-c` are discoverable through `pkg-config`, Forge uses the C grammar for `.c` and `.h` files. Other languages and C++ use the built-in tokenizer. Set `WITH_TREE_SITTER=0` to disable the optional parser.
 
@@ -73,6 +75,7 @@ sudo make uninstall
 | `Alt+.` | Code actions (quick fixes, refactorings) |
 | `Alt+K` | Signature help (also shown automatically after `(` and `,`) |
 | `Alt+O` or `@` in the palette | Go to a symbol in this file |
+| `#` in the palette | Go to a symbol anywhere in the project (asks the language server as you type) |
 | `F8` / `F7` | Next / previous problem; `Alt+D` shows the Problems panel |
 | `Ctrl+]` | Go to definition |
 | `Alt+G` | Git actions (stage, commit, branches, compare with HEAD) |
@@ -205,7 +208,7 @@ The gutter compares the buffer, saved or not, with the staged version: a green `
 
 ## Configuration
 
-`~/.config/forge/config.toml`, reloaded on change. `./build.sh setup` writes a starter file.
+`~/.config/forge/config.toml` (or `$XDG_CONFIG_HOME/forge/config.toml`), reloaded on change. `./build.sh setup` writes a starter file.
 
 ```toml
 [editor]
@@ -229,8 +232,15 @@ split_ratio = 50          # left pane percentage, clamped to 25..75
 [ui.slots.statusbar]
 widgets = ["filename", "git_branch", "lsp_status", "cursor_pos", "theme", "encoding", "line_count"]
 
+[guild]
+announce_lan = true       # false: forge-net does not announce you over mDNS (you still see others)
+away_after = 600          # seconds without a key before peers see you as away; 0 = never
+
 [hooks]
 on_save = "clang-format -i $FILE"   # runs via sh; $FILE is quoted for you
+on_open = ""
+on_close = ""
+on_git_commit = "make test"         # after a commit from Alt+G; see below
 
 [lang.python]              # any language id: c, cpp, python, rust, go, js, ts, make, ...
 indent = 4
@@ -256,12 +266,28 @@ final_newline = true
 
 Key names are `Ctrl+A`…`Ctrl+Z` (also `Ctrl+\\`, `Ctrl+]`, `Ctrl+/`), `Alt+<character>` (`Alt+Shift+M` for a capital), `F1`…`F12`, and `Alt+Up`, `Alt+Down`, `Alt+Enter`, `Ctrl+PageUp`, `Ctrl+PageDown`, `Ctrl+Left`, `Ctrl+Right`, `Shift+Tab`. Terminals cannot tell some keys apart, so these are refused with a message: `Ctrl+Shift+<letter>`, `Ctrl+Alt+<letter>`, and `Ctrl+I`, `Ctrl+M`, `Ctrl+H` (they are Tab, Enter and Backspace). A plain letter cannot be bound, because it would stop you typing it. An unknown command is reported in the status bar when you press the key and when the file loads.
 
+**Leader keys.** `leader` names one key that starts a two-key sequence; `"leader+<key>"` binds the key pressed after it. After the leader any key counts, plain letters included (`leader+f` and `leader+F` are different). The second key must come within `leader_timeout` milliseconds (default 1000); `Esc` cancels. `F1` lists the leader bindings.
+
+```toml
+[keys]
+leader = "Alt+Space"
+"leader+f" = "Open File"
+"leader+e" = "Toggle Explorer"
+"leader+F2" = "Rename Symbol"
+```
+
+**Hooks** run through `sh` in the background with the editor's privileges, so put only commands you trust in your config. `on_git_commit` runs after a commit made from the Git menu, in the repository's work tree, with `$FILE` the current file and `FORGE_COMMIT` (short id) and `FORGE_COMMIT_MESSAGE` in the environment. It does not run for commits made outside Forge; use a git hook for those.
+
+`[guild] announce_lan` is read by `forge-net` when it starts, so restart it (or the editor that started it) after changing it.
+
 `[lang.*]` values override `[editor]` for that language. `formatter = "lsp"` formats with the language server instead of a command. Without a formatter, `Alt+Shift+F` uses the server if it can format. Built-in formatter defaults: `clang-format` (C, C++), `black` (Python), `rustfmt`, `gofmt`. Makefiles always indent with tabs.
 
 Language servers are found on `$PATH`: `clangd`, `pyright-langserver` / `pylsp`, `rust-analyzer`,
-`typescript-language-server`, `gopls`, `lua-language-server`.
+`typescript-language-server`, `gopls`, `lua-language-server`. The `#` project symbol search finds what the server has indexed: clangd indexes the whole project only when it has a `compile_commands.json` (for example from `bear -- make`), and otherwise only the files that are open.
 
 ## Extending Forge
+
+**[docs/EXTENDING.md](docs/EXTENDING.md)** is the full guide, for people and AI models: which mechanism to use, the ForgeScript and worker protocol references, native C panels, and tested examples in `scripts/examples/` and `plugins/examples/`. This section is the summary.
 
 Everything below is off by default except hooks, which you write yourself.
 
@@ -270,7 +296,7 @@ Everything below is off by default except hooks, which you write yourself.
 | Shell hooks (`[hooks]`) | `sh -c`, as you | set a command |
 | ForgeScript (`~/.config/forge/scripts/*.fs`) | in-editor VM | drop a file in; `run` needs `[scripts] allow_shell = true` |
 | Worker plugins (`~/.config/forge/plugins/*.forge-plugin`) | Bubblewrap namespace with restricted filesystem, no network, and resource limits | `[plugins] allow_workers = true`; requires `bwrap` and working user/network namespaces. Reading editor text also needs `allow_read = true` |
-| Native `.so` plugins | **inside the editor, full privileges** | `[plugins] allow_legacy_native = true` |
+| Native `.so` plugins (`~/.config/forge/plugins/*.so`, see `core/forge_api.h`) | **inside the editor, full privileges** | `[plugins] allow_legacy_native = true` |
 
 Worker loading fails closed if Bubblewrap cannot create the sandbox. The worker can read its executable, system runtime files, and `/etc`; `/tmp` is its only writable path. It cannot read the host project or home directory, even though events include the file path; with `[plugins] allow_read = true` it can ask the editor for the text of the open buffer, nothing else. Shell hooks and opt-in native plugins are not sandboxed and run with your account's permissions. Bubblewrap reduces worker access but is not a substitute for an independent security audit.
 
@@ -333,7 +359,7 @@ Events: `save`, `open`, `close`, `keypress` (typed characters) and `response`. A
 | `render_widget` | `title`, `lines` (up to 40) | fills the `plugin` panel |
 | `request` | `id`, `what` | `selection`, `line`, `word`, `cursor`, `language`, `stats` or `text`; answered with a `response` event. Needs `[plugins] allow_read = true`, otherwise the answer is `"ok":false` |
 
-Edits may carry the `seq` of the event they answer; the editor drops them if you typed or moved since, so a slow worker never inserts text in the wrong place. Control characters are removed from anything shown on screen. Protocol 2 workers (`notify`, `insert`) keep working. Responses over 4 KiB or invalid output stop the worker; a slow worker drops events rather than blocking the editor.
+Edits may carry the `seq` of the event they answer; the editor drops them if you typed or moved since, so a slow worker never inserts text in the wrong place. Control characters are removed from anything shown on screen. Protocol 2 workers (`notify`, `insert`) keep working. Responses over 4 KiB or invalid output stop the worker; a slow worker drops events rather than blocking the editor. A worker that crashes, is killed by a limit, or is stopped for bad output is restarted after 1 s, then 2 s, then 4 s, and the status bar says so; if it fails again within a minute of the first restart it stays off until the plugins are reloaded (restart Forge, or `forge plugin disable` then `enable`). A worker that exits with status 0 has chosen to stop and is not restarted.
 
 ### Managing plugins
 
@@ -360,7 +386,9 @@ forge plugin disable autopairs
 forge plugin remove  autopairs
 ```
 
-Installing never enables. `enable` prints every permission the manifest asks for and, without a terminal, refuses unless you pass `--yes`. Local folders only: Forge does not download anything. The state lives in `~/.config/forge/plugins.toml`. A running Forge notices a change within a second and starts or stops the worker; nothing needs restarting. The sandbox above still applies, and `[plugins] allow_workers = true` is still required (reading text also needs `allow_read = true`).
+**Finding plugins.** `forge plugin search <term>` searches the curated list in [`plugins/REGISTRY.md`](plugins/REGISTRY.md) (fetched from the main repository with `curl`, cached in `~/.cache/forge/registry.md` for a day), then GitHub repositories with the `forge-plugin` topic. Results from the list are marked *listed*, GitHub-only ones *unlisted*. `--offline` uses only the cached list. `FORGE_REGISTRY_URL` points at another list (an `https://` URL, or a local file path to try out your own). Search only prints: to use a plugin, clone it, read it and `forge plugin install` the folder. To add yours to the list, see `plugins/REGISTRY.md`.
+
+Installing never enables. `enable` prints every permission the manifest asks for and, without a terminal, refuses unless you pass `--yes`. Install takes local folders only: Forge does not download plugins. The state lives in `~/.config/forge/plugins.toml`. A running Forge notices a change within a second and starts or stops the worker; nothing needs restarting. The sandbox above still applies, and `[plugins] allow_workers = true` is still required (reading text also needs `allow_read = true`).
 
 The manifest is enforced, not advisory. A managed worker that sends an action it did not ask for (an `insert` with only `status`, say) has that action dropped and the status bar says which permission is missing:
 
@@ -374,18 +402,18 @@ The manifest is enforced, not advisory. A managed worker that sends an action it
 
 A bad manifest (unknown key or permission, path in `entry`, missing `permissions`) is rejected by `install` with the line at fault. Loose `*.forge-plugin` files without a manifest keep working exactly as before, as "legacy" workers with no permission limits; `forge plugin list` marks them. ForgeScript stays a file in `scripts/`, and native `.so` plugins stay opt-in and unmanaged.
 
-Bundled workers, built by `make plugins` into `build/` (or one at a time with `./forge plugin build plugins/<name>.c`):
+Bundled workers, built by `make plugins` into `build/` (or one at a time with `./forge plugin build plugins/<name>.c`, which puts it in your plugin folder as a loose worker; `./forge plugin build <file.c> <output>` writes it elsewhere, e.g. next to a `forge-plugin.toml` for `forge plugin install`):
 
 - `autopairs` closes brackets and quotes, and steps over a closer you type yourself.
 - `statusbar` shows the word count (needs `allow_read`).
 - `hello_worker` and `notify-on-save.forge-plugin` are minimal examples.
 
-**Native plugins** (`core/forge_api.h`) get the same actions as functions: `forge_insert`, `forge_delete`, `forge_replace_selection`, `forge_set_status`, `forge_open_file`, `forge_goto` and `forge_render_widget`. Their edits now go through undo and collaboration like typed text.
+**Native plugins** (`core/forge_api.h`) get the same actions as functions: `forge_insert`, `forge_delete`, `forge_replace_selection`, `forge_set_status`, `forge_open_file`, `forge_goto` and `forge_render_widget`. Their edits now go through undo and collaboration like typed text. The `forge` binary is linked with `-rdynamic` so a `.so` can resolve these functions; set `EXPORT_LDFLAGS=` to drop that if you never use native plugins.
 
 ## Guild (experimental)
 
 `forge-net` is started automatically by the editor and talks to it over a Unix socket
-(`~/.config/forge/net/forge-net.sock`). Set your identity in `~/.config/forge/profile.toml`:
+(`~/.config/forge/net/forge-net.sock`). Run `forge --setup` once: it asks for your handle, guild, colour and port (Enter keeps the value shown), writes `~/.config/forge/profile.toml`, starts `forge-net` for a few seconds and lists the guildmates it finds on the LAN. If `forge-net` is already running it keeps the profile it read at start; quit the editor that started it to pick up the new one. You can also write the file by hand:
 
 ```toml
 handle = "yourname"
@@ -400,9 +428,11 @@ port   = 9876     # TCP port for peers (default 9876)
 - **Transport:** TCP with X25519 key exchange (identity + per-connection ephemeral keys), XChaCha20-Poly1305.
 - **Trust:** first contact is pinned by fingerprint. Verify it out-of-band, then approve with `:trust accept <fingerprint>`. A changed key is rejected until you approve it again.
 - **Invites:** `:invite [host:port]` opens a tab with a code and your fingerprint. The other person runs `:invite accept` and pastes it into the prompt (the code is too long for the palette).
-- **Presence:** the guild panel (`Ctrl+G`) lists peers as online (`●`) once they have been heard from, and offline (`○`) after 100 s of silence; the status bar says when either changes. Heartbeats go out every 30 s.
+- **Presence:** the guild panel (`Ctrl+G`) lists peers as online (`●`) once they have been heard from, away (`◐`) when their editor has had no keypress for `[guild] away_after` seconds (default 600; `0` never marks you away), and offline (`○`) after 100 s of silence; the status bar says when online or offline changes. Heartbeats go out every 30 s, and a change to away is sent at once.
+- **Shared files:** the panel lists the guild's shared pool, newest first, with who shared each file, its size and age. Focus the panel with `F6`, pick a file with `↑`/`↓` (or `j`/`k`) and press `Enter` to grab it into a new tab, or click it; `r` refreshes and `Esc` returns to the editor.
 - **Chat:** `:chat <text>` to everyone, `:dm <peer> <text>` to one person. The panel keeps the latest messages, and the last 100 are replayed when the editor reconnects to a running `forge-net`.
-- **Commands** (type them in `Ctrl+P`; `:` followed by digits still goes to a line): `:ping`, `:share`, `:grab <peer> <file>`, `:drop <file>`.
+- **Commands** (type them in `Ctrl+P`; `:` followed by digits still goes to a line): `:ping [peer]`, `:share`, `:grab <peer> <file>`, `:drop <file>`.
+- **Pings:** `:ping` points everyone at your cursor; `:ping <peer>` points one person there. A ping carries the file (relative to your project), the line, the five lines around it, your git branch and any problems the language server reports on that line. The person you pinged gets a box with **Jump**, **Chat**, **Collab** and **Dismiss**: `Alt+Enter` jumps, `Esc` dismisses, and the buttons can be clicked. Jump opens the file only if it exists inside their own project; otherwise the lines stay in the box. Chat sends a direct message; Collab offers them your current buffer. The palette has *Ping: Jump to Location*, *Ping: Reply* and *Ping: Collab* for the last ping after the box is gone.
 - **Limits:** shared files and collab buffers are capped at 700 KB; a co-editing session holds at most 8 people (the host and 7 guests).
 
 ### Co-editing
@@ -427,7 +457,7 @@ See [SECURITY.md](SECURITY.md) for the current trust model, hardening notes, and
 
 - Unicode editing uses grapheme boundaries for cursor movement and deletion. Full UAX #29 behavior and Unicode word classes use optional utf8proc; the built-in fallback covers common combining marks, emoji ZWJ sequences, regional-indicator flags, and broad non-ASCII word ranges. Terminal font widths can still differ from Forge's estimate.
 - C and header files use the optional tree-sitter C grammar when installed; C++ and Rust, Python, JavaScript/TypeScript, Go, shell, JSON, TOML, and unknown files use the built-in tokenizer. Python triple-quoted strings and JavaScript template literals carry across lines. The tokenizer does not parse nested syntax or template interpolation.
-- Clipboard uses `wl-clipboard`, `xclip`, or `xsel`; paste is capped at 8 MiB and inserts at all active cursors. Replacing a visual selection is single-cursor only. Large pastes are refused during Guild co-editing to avoid silently diverging peers.
+- Clipboard uses `pbcopy`/`pbpaste` on macOS, otherwise `wl-clipboard`, `xclip`, or `xsel`; paste is capped at 8 MiB and inserts at all active cursors. Replacing a visual selection is single-cursor only. Large pastes are refused during Guild co-editing to avoid silently diverging peers.
 - Editor panes: up to six, side by side or stacked (see *Editor panes*). Only side-by-side dividers can be dragged with the mouse; stacked panes are resized with the Pane Taller / Shorter commands. Panes cannot float, and the editor area stays in the middle; panels dock around it, and *Maximize Panel* squeezes it to its minimum. A pane shows one buffer at a time (switch with `Ctrl+PgUp` / `Ctrl+PgDn`). `[ui].split_ratio` sets where the first side-by-side split starts (25 to 75). Forge has no Vim-style modal mode; an old `modal = true` is ignored with a warning. Rebind keys with `[keys]` instead.
 - Status bar fields can be reordered or hidden with `[ui.slots.statusbar].widgets`; supported fields are `filename`, `git_branch`, `lsp_status`, `cursor_pos`, `theme`, `encoding`, `line_count`, `scroll` (All/Top/Bot/NN%), `clock` (HH:MM) and `wrap`, up to 12 of them. Segments from scripts and plugins follow them. When the bar is too narrow, fields are dropped from the front. `mode_indicator` remains on the left beside the status message. Panels can be docked on any side (see *Panels and layout*), but there are no floating windows and a slot holds panels of one orientation. Older `[ui.slots.topbar]`, `bottombar` and `right_panel` sections still load and are mapped to `top`, `bottom` and `right`.
 
@@ -436,6 +466,7 @@ See [SECURITY.md](SECURITY.md) for the current trust model, hardening notes, and
 ```sh
 make test            # C unit tests
 make fuzz            # ASan/UBSan: piece-tree fuzz, IPC framing, LSP JSON, palette rendering
+make portable-test   # the C tests again with the macOS/BSD code paths (core/compat.h)
 make gittest         # libgit2 integration (WITH_GIT=1)
 make bench           # first-frame and keystroke latency in a pty (needs python3)
 (cd net && cargo test)

@@ -90,6 +90,10 @@ bool clipboard_read(char **out, size_t *out_len) {
     *out = NULL;
     *out_len = 0;
     static const char *commands[] = {
+#ifdef __APPLE__
+        /* pbpaste converts by locale; ask for UTF-8 whatever LANG says */
+        "LC_CTYPE=UTF-8 pbpaste 2>/dev/null",
+#endif
         "wl-paste --no-newline 2>/dev/null",
         "xclip -selection clipboard -o 2>/dev/null",
         "xsel --clipboard --output 2>/dev/null",
@@ -118,6 +122,9 @@ static bool write_to(const char *command, const char *text, size_t len) {
 bool clipboard_write(const char *text, size_t len) {
     if ((!text && len) || len > CLIPBOARD_MAX_BYTES) return false;
     static const char *commands[] = {
+#ifdef __APPLE__
+        "LC_CTYPE=UTF-8 pbcopy 2>/dev/null",
+#endif
         "wl-copy 2>/dev/null",
         "xclip -selection clipboard 2>/dev/null",
         "xsel --clipboard --input 2>/dev/null",

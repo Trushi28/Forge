@@ -5,7 +5,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::collab::{CollabManager, CollabSession};
-use crate::guild::GuildState;
+use crate::guild::{GuildState, PingDetail};
 use crate::peer::{PeerMsg, PeerRuntime};
 use crate::transfer::FilePool;
 
@@ -69,10 +69,16 @@ pub enum IncomingMsg {
         target: String,
         file: String,
         line: i32,
+        #[serde(flatten)]
+        detail: PingDetail,
     },
 
     #[serde(rename = "GUILD_STATUS")]
     GuildStatus,
+
+    /// The editor has had no keypress for a while (or has again)
+    #[serde(rename = "SET_AWAY")]
+    SetAway { away: bool },
 
     /// Where the local cursor is in a co-editing session (the editor throttles)
     #[serde(rename = "CURSOR_SEND")]
@@ -123,11 +129,16 @@ pub enum OutgoingMsg {
     #[serde(rename = "PEER_OFFLINE")]
     PeerOffline { handle: String },
 
+    #[serde(rename = "PEER_AWAY")]
+    PeerAway { handle: String, away: bool },
+
     #[serde(rename = "PING_RECV")]
     PingRecv {
         from: String,
         file: String,
         line: i32,
+        #[serde(flatten)]
+        detail: PingDetail,
     },
 
     #[serde(rename = "COLLAB_REQUEST")]
@@ -218,6 +229,7 @@ pub struct PeerInfo {
     pub addr: String,
     pub current_file: String,
     pub online: bool,
+    pub away: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -233,6 +245,8 @@ pub struct SharedFileInfo {
     pub name: String,
     pub from: String,
     pub size: usize,
+    /// Unix seconds when it was shared
+    pub time: u64,
 }
 
 /// Read a length-prefixed message from the stream
@@ -717,15 +731,18 @@ async fn connection_loop(
                 eprintln!("forge-net: file dropped: {}", name);
             }
 
-            IncomingMsg::Ping { target, file, line } => {
+            IncomingMsg::Ping { target, mut file, line, detail } => {
                 let gs = guild_state.lock().await;
                 let my_handle = gs.my_handle.clone();
                 drop(gs);
 
+                crate::guild::truncate_utf8(&mut file, crate::guild::PING_MAX_FILE);
+                let detail = detail.capped();
                 let ping = PeerMsg::Ping {
                     from: my_handle.clone(),
                     file: file.clone(),
                     line,
+                    detail: detail.clone(),
                 };
                 if target == "all" {
                     peer_runtime.broadcast(ping).await;
@@ -738,8 +755,21 @@ async fn connection_loop(
                     from: my_handle.clone(),
                     file,
                     line,
+                    detail,
                 };
                 let _ = write_message(&mut writer, &resp).await;
+            }
+
+            IncomingMsg::SetAway { away } => {
+                let changed = {
+                    let mut gs = guild_state.lock().await;
+                    let changed = gs.my_away != away;
+                    gs.my_away = away;
+                    changed
+                };
+                if changed {
+                    peer_runtime.send_presence().await;
+                }
             }
 
             IncomingMsg::GuildStatus => {
@@ -754,18 +784,23 @@ async fn connection_loop(
                         addr: p.addr.clone(),
                         current_file: p.current_file.clone(),
                         online: p.online,
+                        away: p.away,
                     })
                     .collect();
 
-                let shared_files: Vec<SharedFileInfo> = pool
+                let mut shared_files: Vec<SharedFileInfo> = pool
                     .files
                     .values()
                     .map(|f| SharedFileInfo {
                         name: f.name.clone(),
                         from: f.from.clone(),
                         size: f.size,
+                        time: f.timestamp,
                     })
                     .collect();
+                // Newest first, and only as many as the panel can list.
+                shared_files.sort_by(|a, b| b.time.cmp(&a.time).then(a.name.cmp(&b.name)));
+                shared_files.truncate(32);
 
                 let resp = OutgoingMsg::GuildStatusResp {
                     guild_name: gs.guild_name.clone(),

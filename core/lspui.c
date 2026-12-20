@@ -715,6 +715,132 @@ void cmd_goto_symbol(void *ctx) {
   E.palette.wants_symbols = true;
 }
 
+/* ── Workspace symbols (palette '#') ─────────────────────── */
+
+/* The list on screen is a copy, so a later reply cannot change what an
+   index means between showing it and choosing it. */
+static struct {
+  bool active;                 /* the '#' list is open */
+  bool dirty;                  /* the query changed since the last request */
+  bool waiting;                /* a request is out */
+  LSPClient *client;
+  char query[PALETTE_MAX_INPUT];
+  struct timespec changed;
+  LSPWorkspaceSymbol *shown;
+  int shown_count;
+} g_wsym;
+
+#define WSYM_DEBOUNCE_MS 150
+
+static void wsymbol_chosen(int index, void *ctx) {
+  (void)ctx;
+  if (index < 0 || index >= g_wsym.shown_count || !g_wsym.shown) return;
+  const LSPWorkspaceSymbol *ws = &g_wsym.shown[index];
+  char path[PATH_MAX];
+  if (!lsp_uri_to_path(ws->uri, path, sizeof(path))) {
+    render_set_status(&E.render, "Cannot open %s", ws->uri);
+    return;
+  }
+  if (!goto_location("", path, ws->line + 1, 1)) return;
+  E.cx = line_byte_col_from_lsp_utf16(E.buf, E.cy, ws->col);
+  clamp_cx(&E.cx, E.cy);
+  render_set_status(&E.render, "%s (%s)", ws->name, symbol_kind_name(ws->kind));
+}
+
+void cmd_goto_workspace_symbol(void *ctx) {
+  (void)ctx;
+  palette_show(&E.palette);
+  palette_handle_key(&E.palette, '#');
+}
+
+/* The path shown beside a symbol: relative to the project when inside it. */
+static void wsym_where(const LSPWorkspaceSymbol *ws, const char *root, char *out, size_t cap) {
+  char path[PATH_MAX];
+  if (!lsp_uri_to_path(ws->uri, path, sizeof(path))) snprintf(path, sizeof(path), "%s", ws->uri);
+  size_t rl = strlen(root);
+  const char *shown = path;
+  if (rl && strncmp(path, root, rl) == 0 && path[rl] == '/') shown = path + rl + 1;
+  snprintf(out, cap, "%s:%d", shown, ws->line + 1);
+}
+
+void workspace_symbols_tick(void) {
+  PaletteState *ps = &E.palette;
+  if (ps->visible && ps->wants_workspace_symbols) {
+    ps->wants_workspace_symbols = false;
+    ps->pick_fn = wsymbol_chosen;
+    memset(g_wsym.query, 0, sizeof(g_wsym.query));
+    g_wsym.active = true;
+    g_wsym.dirty = false;
+    g_wsym.waiting = false;
+    g_wsym.client = E.lsp;
+    if (!E.lsp || !E.lsp->running || !E.lsp->initialized || !E.lsp->caps.workspace_symbols) {
+      g_wsym.active = false;
+      palette_pick_reset(ps, !E.lsp ? "No language server for this file"
+                             : !E.lsp->initialized ? "The language server is still starting"
+                                                   : "The language server cannot search the project");
+      palette_pick_done(ps);
+    }
+    E.render.full_redraw = true;
+    return;
+  }
+  if (!g_wsym.active) return;
+  if (!ps->visible || ps->mode != PALETTE_PICK || ps->pick_fn != wsymbol_chosen ||
+      g_wsym.client != E.lsp) {
+    g_wsym.active = false;
+    return;
+  }
+  LSPClient *c = g_wsym.client;
+
+  if (strcmp(ps->input, g_wsym.query) != 0) {
+    snprintf(g_wsym.query, sizeof(g_wsym.query), "%s", ps->input);
+    get_time(&g_wsym.changed);
+    g_wsym.dirty = true;
+    if (!g_wsym.query[0]) {               /* nothing typed: nothing to search */
+      g_wsym.dirty = false;
+      g_wsym.shown_count = 0;
+      palette_pick_reset(ps, "Type a name to search the whole project");
+      palette_pick_done(ps);
+      E.render.full_redraw = true;
+      return;
+    }
+  }
+  if (g_wsym.dirty && ms_since(&g_wsym.changed) >= WSYM_DEBOUNCE_MS) {
+    g_wsym.dirty = false;
+    g_wsym.waiting = true;
+    lsp_flush_active_buffer();
+    lsp_request_workspace_symbols(c, g_wsym.query);
+    ps->pick_loading = true;
+    snprintf(ps->pick_empty, sizeof(ps->pick_empty), "Searching\xe2\x80\xa6");
+    E.render.full_redraw = true;
+  }
+  if (g_wsym.waiting && c->wsymbols_ready) {
+    c->wsymbols_ready = false;
+    g_wsym.waiting = false;
+    if (!g_wsym.shown) g_wsym.shown = calloc(LSP_MAX_WSYMBOLS, sizeof(*g_wsym.shown));
+    int n = g_wsym.shown ? c->wsymbol_count : 0;
+    if (n > PALETTE_MAX_PICK) n = PALETTE_MAX_PICK;
+    if (n > 0) memcpy(g_wsym.shown, c->wsymbols, (size_t)n * sizeof(*g_wsym.shown));
+    g_wsym.shown_count = n;
+    char root[PATH_MAX], rroot[PATH_MAX];
+    project_root(root, sizeof(root));
+    if (!realpath(root, rroot)) snprintf(rroot, sizeof(rroot), "%s", root);
+    palette_pick_reset(ps, "No symbols match");
+    for (int i = 0; i < n; i++) {
+      const LSPWorkspaceSymbol *ws = &g_wsym.shown[i];
+      char where[300], detail[400], label[160];
+      wsym_where(ws, rroot, where, sizeof(where));
+      snprintf(detail, sizeof(detail), "%s%s%s \xc2\xb7 %s", symbol_kind_name(ws->kind),
+               ws->container[0] ? " in " : "", ws->container, where);
+      snprintf(label, sizeof(label), "%s", ws->name);
+      render_sanitize_text(label);
+      render_sanitize_text(detail);
+      palette_pick_add(ps, label, detail);
+    }
+    palette_pick_done(ps);
+    E.render.full_redraw = true;
+  }
+}
+
 /* ── Signature help ──────────────────────────────────────── */
 
 void signature_hide(void) {

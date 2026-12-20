@@ -26,6 +26,9 @@ const char *symbol_kind_name(int kind);
 void symbol_chosen(int index, void *ctx);
 void palette_symbols_requested(void);
 void cmd_goto_symbol(void *ctx);
+/* Palette '#': search the project's symbols as you type (call every loop pass). */
+void workspace_symbols_tick(void);
+void cmd_goto_workspace_symbol(void *ctx);
 void signature_hide(void);
 void cmd_signature_help(void *ctx);
 void signature_after_typing(int key);

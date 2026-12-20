@@ -1,4 +1,5 @@
 #include "forgescript.h"
+#include "compat.h"
 #include "plugin.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -661,7 +662,7 @@ bool fs_vm_load_script(ForgeScriptVM *vm, const char *path) {
     struct stat st;
     if (stat(path, &st) == 0) {
         sc->mtime = st.st_mtime;
-        sc->mtime_ns = st.st_mtim.tv_nsec;
+        sc->mtime_ns = FORGE_ST_MTIM(st).tv_nsec;
     }
 
     vm->last_error[0] = '\0';
@@ -714,7 +715,7 @@ int fs_vm_hot_reload(ForgeScriptVM *vm) {
             reloaded++;
             continue;
         }
-        if (st.st_mtime == sc->mtime && st.st_mtim.tv_nsec == sc->mtime_ns) continue;
+        if (st.st_mtime == sc->mtime && FORGE_ST_MTIM(st).tv_nsec == sc->mtime_ns) continue;
 
         /* File changed — reload */
         char path[512];
@@ -747,7 +748,7 @@ int fs_vm_hot_reload(ForgeScriptVM *vm) {
         memset(sc, 0, sizeof(*sc));
         fs_copy(sc->filepath, sizeof(sc->filepath), path);
         sc->mtime = st.st_mtime;
-        sc->mtime_ns = st.st_mtim.tv_nsec;
+        sc->mtime_ns = FORGE_ST_MTIM(st).tv_nsec;
 
         vm->last_error[0] = '\0';
         if (compile_script(sc, src, vm->last_error, sizeof(vm->last_error))) {

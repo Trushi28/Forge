@@ -490,6 +490,7 @@ int input_parse_key_name(const char *name, char *err, size_t errsz) {
     {"up",       false, true,  false, KEY_ALT_UP},
     {"down",     false, true,  false, KEY_ALT_DOWN},
     {"enter",    false, true,  false, KEY_ALT_ENTER},
+    {"space",    false, true,  false, KEY_ALT(' ')},
     {"tab",      false, false, true,  KEY_SHIFT_TAB},
     {"pageup",   true,  false, false, KEY_CTRL_PAGE_UP},
     {"pagedown", true,  false, false, KEY_CTRL_PAGE_DOWN},

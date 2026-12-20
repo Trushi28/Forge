@@ -846,7 +846,7 @@ static void test_explorer_tree(void) {
 
 static struct {
     char inserted[256], replaced[256], status_owner[160], status[256];
-    char opened[256], widget_title[96], widget[4][FS_WIDGET_LINE];
+    char opened[256], widget_title[96], widget[8][FS_WIDGET_LINE];
     int goto_line, widget_count;
     bool widget_in_status;
 } fsh;
@@ -866,7 +866,7 @@ static void fsh_widget(void *c, const char *o, const char *title,
     snprintf(fsh.widget_title, sizeof fsh.widget_title, "%s", title);
     fsh.widget_count = n;
     fsh.widget_in_status = in_status;
-    for (int i = 0; i < n && i < 4; i++) snprintf(fsh.widget[i], FS_WIDGET_LINE, "%s", lines[i]);
+    for (int i = 0; i < n && i < 8; i++) snprintf(fsh.widget[i], FS_WIDGET_LINE, "%s", lines[i]);
 }
 static bool fsh_read(void *c, const char *what, char *out, size_t cap) {
     (void)c;
@@ -1318,6 +1318,33 @@ static void test_palette_colon_runs_commands_and_lines(void) {
     ASSERT_EQ_INT(ps.goto_line, 0);
 }
 
+static int ws_picked = -1;
+static void ws_pick(int index, void *ctx) { (void)ctx; ws_picked = index; }
+
+static void test_palette_hash_searches_the_project(void) {
+    PaletteState ps;
+    palette_init(&ps);
+    palette_show(&ps);
+    palette_type(&ps, "#");
+    CHECK(ps.mode == PALETTE_PICK && ps.wants_workspace_symbols && ps.pick_server_query,
+          "'#' opens a list the editor fills from a server query");
+    ASSERT_EQ_STR(ps.input, "");
+    ps.wants_workspace_symbols = false;
+    ps.pick_fn = ws_pick;
+    palette_type(&ps, "prs");
+    palette_pick_reset(&ps, "Searching");
+    palette_pick_add(&ps, "parse_line", "function");
+    palette_pick_add(&ps, "Parser", "struct");   /* no fuzzy match for "prs" order needed */
+    palette_pick_done(&ps);
+    ASSERT_EQ_INT(ps.filtered_count, 2);
+    ASSERT_EQ_STR(ps.input, "prs");
+    palette_type(&ps, "\r");
+    ASSERT_EQ_INT(ws_picked, 0);
+    palette_show(&ps);
+    palette_type(&ps, "@");
+    CHECK(!ps.pick_server_query && ps.wants_symbols, "'@' still filters locally");
+}
+
 static void run_feature_tests(void) {
     printf("\n" ANSI_BOLD "── Prompt / Recovery / Input Tests ──" ANSI_RESET "\n");
     RUN_TEST(test_prompt_choice_and_cancel);
@@ -1356,4 +1383,174 @@ static void run_feature_tests(void) {
     RUN_TEST(test_undo_barrier_after_remote_edit);
     RUN_TEST(test_status_text_is_sanitized);
     RUN_TEST(test_palette_colon_runs_commands_and_lines);
+    RUN_TEST(test_palette_hash_searches_the_project);
+}
+
+/* ── docs/EXTENDING.md examples: each one must keep working ──── */
+
+static void test_example_scripts(void) {
+    ForgeScriptVM *vm = &fs_test_vm;
+    fs_vm_init(vm);
+    FSHost host = {.insert = fsh_insert, .replace_selection = fsh_replace,
+                   .set_status = fsh_status, .open_file = fsh_open,
+                   .goto_line = fsh_goto, .widget = fsh_widget, .read = fsh_read};
+    fs_vm_set_host(vm, &host);
+    memset(&fsh, 0, sizeof fsh);
+    CHECK(fs_vm_load_script(vm, "scripts/examples/markdown.fs"), "markdown.fs compiles");
+    ASSERT_EQ_STR(vm->last_error, "");
+    CHECK(fs_vm_load_script(vm, "scripts/examples/cursor-panel.fs"), "cursor-panel.fs compiles");
+    ASSERT_EQ_STR(vm->last_error, "");
+
+    int link = -1;
+    for (int i = 0; i < fs_vm_command_count(vm); i++)
+        if (!strcmp(fs_vm_command_title(vm, i), "Markdown: Link from selection")) link = i;
+    CHECK(link >= 0, "the link command is in the palette");
+    fs_vm_set_context(vm, "/tmp/notes.md", "Forge");
+    CHECK(fs_vm_run_command(vm, link), "link command runs");
+    ASSERT_EQ_STR(fsh.replaced, "[Forge](https://)");
+
+    fs_vm_fire_event(vm, FS_EVENT_OPEN, "/tmp/notes.md");
+    fs_vm_refresh_widgets(vm);
+    CHECK(!fsh.widget_in_status, "the Cursor widget is a panel");
+    ASSERT_EQ_STR(fsh.widget_title, "Cursor");
+    ASSERT_EQ_INT(fsh.widget_count, 5);
+    ASSERT_EQ_STR(fsh.widget[4], "note:  opened /tmp/notes.md");
+    fs_vm_free(vm);
+}
+
+static FILE *popen2(const char *exe, FILE **to_child, pid_t *pid) {
+    int in[2], out[2];
+    if (pipe(in) || pipe(out)) return NULL;
+    *pid = fork();
+    if (*pid == 0) {
+        dup2(in[0], 0); dup2(out[1], 1);
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+        execl(exe, exe, (char *)NULL);
+        _exit(127);
+    }
+    close(in[0]); close(out[1]);
+    *to_child = fdopen(in[1], "w");
+    return fdopen(out[0], "r");
+}
+
+static void test_example_worker_doc_stats(void) {
+    char dir[] = "/tmp/forge-docstats-XXXXXX";
+    ASSERT_NOT_NULL(mkdtemp(dir));
+    char exe[256];
+    snprintf(exe, sizeof exe, "%s/doc-stats.forge-plugin", dir);
+    char *args[] = {"plugin", "build", "plugins/examples/doc-stats/doc-stats.c", exe};
+    ASSERT_EQ_INT(plugin_cli(4, args), 0);
+
+    PluginInfo pi;
+    char err[200] = "";
+    char *manifest = NULL;
+    FILE *mf = fopen("plugins/examples/doc-stats/forge-plugin.toml", "r");
+    ASSERT_NOT_NULL(mf);
+    manifest = calloc(1, 4096);
+    fread(manifest, 1, 4095, mf);
+    fclose(mf);
+    CHECK(plugin_manifest_parse(manifest, &pi, err, sizeof err), "doc-stats manifest parses");
+    free(manifest);
+    ASSERT_EQ_INT((int)pi.perms, (int)(PLUGIN_PERM_READ | PLUGIN_PERM_PANEL));
+
+    /* Talk to it directly, the way the editor does (without the sandbox). */
+    FILE *to = NULL;
+    pid_t pid;
+    FILE *from = popen2(exe, &to, &pid);
+    ASSERT_NOT_NULL(from);
+    char a[1024] = "", b[1024] = "", c[1024] = "";
+    fputs("{\"protocol\":3,\"event\":\"open\",\"key\":0,\"seq\":1,\"file\":\"/p/a.md\"}\n", to);
+    fflush(to);
+    CHECK(fgets(a, sizeof a, from) && fgets(b, sizeof b, from), "two requests");
+    CHECK(strstr(a, "\"what\":\"stats\"") && strstr(a, "\"id\":1"), "asks for stats");
+    CHECK(strstr(b, "\"what\":\"selection\"") && strstr(b, "\"id\":2"), "asks for the selection");
+    fputs("{\"protocol\":3,\"event\":\"response\",\"id\":1,\"what\":\"stats\",\"ok\":true,"
+          "\"truncated\":false,\"value\":\"120 800 4100\"}\n", to);
+    fputs("{\"protocol\":3,\"event\":\"response\",\"id\":2,\"what\":\"selection\",\"ok\":true,"
+          "\"truncated\":false,\"value\":\"one two\\nthree\"}\n", to);
+    fflush(to);
+    CHECK(fgets(c, sizeof c, from) != NULL, "draws after both replies");
+    CHECK(strstr(c, "\"action\":\"render_widget\"") != NULL, "a render_widget action");
+    CHECK(strstr(c, "120 lines, 800 words, 4100 bytes") != NULL, "file stats shown");
+    CHECK(strstr(c, "2 lines, 3 words, 13 bytes") != NULL, "selection stats shown");
+    fclose(to);
+    int status = -1;
+    waitpid(pid, &status, 0);
+    fclose(from);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "exits 0 when stdin closes");
+    unlink(exe);
+    rmdir(dir);
+}
+
+static char g_native_title[64], g_native_rows[8][PLUGIN_WIDGET_LINE], g_native_status[64];
+static int g_native_count;
+static void native_widget(const char *owner, const char *title,
+                          const char (*lines)[PLUGIN_WIDGET_LINE], int count) {
+    (void)owner;
+    snprintf(g_native_title, sizeof g_native_title, "%s", title);
+    g_native_count = count;
+    for (int i = 0; i < count && i < 8; i++) snprintf(g_native_rows[i], PLUGIN_WIDGET_LINE, "%s", lines[i]);
+}
+static void native_status(const char *owner, const char *text) {
+    (void)owner;
+    snprintf(g_native_status, sizeof g_native_status, "%s", text);
+}
+
+static void test_example_native_panel(void) {
+    char so[] = "/tmp/forge-native-XXXXXX.so";
+    int fd = mkstemps(so, 3);
+    CHECK(fd >= 0, "temp file");
+    close(fd);
+    char cmd[600];
+#ifdef __APPLE__
+    const char *undefined_ok = " -undefined dynamic_lookup";   /* forge_* come from the host */
+#else
+    const char *undefined_ok = "";
+#endif
+    snprintf(cmd, sizeof cmd, "cc -shared -fPIC -O2 -I core%s -o %s plugins/examples/native-panel/native-panel.c",
+             undefined_ok, so);
+    if (system(cmd) != 0) {
+        puts("SKIP — no C compiler for the native example");
+        tests_skipped++;
+        unlink(so);
+        return;
+    }
+    Buffer *buf = buffer_new("first\nsecond line\nthird\n", 24);
+    int cx = 3, cy = 1;
+    RenderState render = {0};
+    EditorContext ctx = {0};
+    ctx.buf = buf; ctx.cx = &cx; ctx.cy = &cy; ctx.render = &render;
+    ctx.render_widget = native_widget;
+    ctx.set_status_field = native_status;
+    PluginHost host;
+    plugin_host_init(&host);
+    plugin_set_editor_context(&ctx);
+    CHECK(plugin_host_load(&host, so), "the forge binary exports what native plugins call");
+    plugin_on_keypress(&host, 'x', buf);
+    ASSERT_EQ_STR(g_native_title, "Native panel");
+    ASSERT_EQ_INT(g_native_count, 5);
+    ASSERT_EQ_STR(g_native_rows[0], "cursor  2:4");
+    ASSERT_EQ_STR(g_native_rows[4], "line    second line");
+    plugin_on_save(&host, "/tmp/a.txt");
+    ASSERT_EQ_STR(g_native_status, "1 save");
+    plugin_host_free(&host);
+    plugin_set_editor_context(NULL);
+    buffer_free(buf);
+    unlink(so);
+}
+
+static void test_config_default_path_follows_xdg(void) {
+    char *old_xdg = getenv("XDG_CONFIG_HOME") ? strdup(getenv("XDG_CONFIG_HOME")) : NULL;
+    char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+    setenv("HOME", "/home/someone", 1);
+    setenv("XDG_CONFIG_HOME", "/xdg/conf", 1);
+    ASSERT_EQ_STR(config_default_path(), "/xdg/conf/forge/config.toml");
+    setenv("XDG_CONFIG_HOME", "relative/conf", 1);   /* not absolute: ignored */
+    ASSERT_EQ_STR(config_default_path(), "/home/someone/.config/forge/config.toml");
+    unsetenv("XDG_CONFIG_HOME");
+    ASSERT_EQ_STR(config_default_path(), "/home/someone/.config/forge/config.toml");
+    if (old_xdg) setenv("XDG_CONFIG_HOME", old_xdg, 1);
+    if (old_home) setenv("HOME", old_home, 1); else unsetenv("HOME");
+    free(old_xdg);
+    free(old_home);
 }

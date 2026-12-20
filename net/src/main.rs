@@ -74,23 +74,28 @@ async fn main() {
     let handle = gs.my_handle.clone();
     let guild_name = gs.guild_name.clone();
     let port = gs.port;
+    let announce_lan = gs.announce_lan;
     drop(gs);
 
-    match discovery::announce(
-        &handle,
-        &guild_name,
-        port,
-        &identity.public_key_b64(),
-        &identity.fingerprint(),
-    ) {
-        Ok(_mdns) => {
-            eprintln!("forge-net: mDNS announced");
-            // Keep mdns daemon alive by not dropping it
-            // It will be cleaned up when the process exits
-            std::mem::forget(_mdns);
-        }
-        Err(e) => {
-            eprintln!("forge-net: mDNS announce failed: {}", e);
+    if !announce_lan {
+        eprintln!("forge-net: not announcing on the LAN ([guild] announce_lan = false)");
+    } else {
+        match discovery::announce(
+            &handle,
+            &guild_name,
+            port,
+            &identity.public_key_b64(),
+            &identity.fingerprint(),
+        ) {
+            Ok(_mdns) => {
+                eprintln!("forge-net: mDNS announced");
+                // Keep mdns daemon alive by not dropping it
+                // It will be cleaned up when the process exits
+                std::mem::forget(_mdns);
+            }
+            Err(e) => {
+                eprintln!("forge-net: mDNS announce failed: {}", e);
+            }
         }
     }
 

@@ -8,6 +8,23 @@ TARGET  = forge
 PREFIX  ?= /usr/local
 DESTDIR ?=
 
+# ── macOS ─────────────────────────────────────────────────────
+# Xcode's command line tools provide cc/make; Homebrew provides pkg-config,
+# libgit2, utf8proc and tree-sitter (`brew install pkg-config libgit2
+# utf8proc tree-sitter`), and Homebrew's pkg-config already knows its prefix.
+# Worker plugins stay off: there is no Bubblewrap, and Forge does not run
+# them unsandboxed.
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  CC = cc
+  CFLAGS += -D_DARWIN_C_SOURCE -Wno-unknown-warning-option
+  NATIVE_PLUGIN_LDFLAGS = -undefined dynamic_lookup
+  LEAK_CHECK = 0          # LeakSanitizer is not supported on macOS
+else
+  NATIVE_PLUGIN_LDFLAGS =
+  LEAK_CHECK = 1
+endif
+
 # ── Optional libgit2 support ──────────────────────────────────
 # Auto-detected with pkg-config (needs the libgit2 *headers*: libgit2-dev /
 # libgit2-devel; on Arch just `libgit2`).  Override with:
@@ -42,6 +59,10 @@ ifneq ($(shell pkg-config --exists tree-sitter tree-sitter-c 2>/dev/null && echo
   TREE_SITTER_LDFLAGS = $(shell pkg-config --libs tree-sitter tree-sitter-c 2>/dev/null)
 endif
 endif
+
+# Extra flags from the command line, kept alongside the ones above:
+#   make EXTRA_CFLAGS=-DFORGE_FORCE_PORTABLE
+CFLAGS += $(EXTRA_CFLAGS)
 
 SRCS = $(SRCDIR)/arena.c      \
        $(SRCDIR)/panes.c      \
@@ -80,6 +101,8 @@ SRCS = $(SRCDIR)/arena.c      \
        $(SRCDIR)/layout.c     \
        $(SRCDIR)/explorer.c   \
        $(SRCDIR)/lspedit.c    \
+       $(SRCDIR)/setup.c      \
+       $(SRCDIR)/registry.c   \
        $(SRCDIR)/main.c
 
 OBJS = $(patsubst $(SRCDIR)/%.c,$(BUILDDIR)/%.o,$(SRCS))
@@ -90,15 +113,19 @@ EDITOR_ONLY = $(SRCDIR)/main.c $(SRCDIR)/collab.c $(SRCDIR)/guildui.c $(SRCDIR)/
 # Objects needed for tests (everything except those)
 TEST_OBJS = $(filter-out $(patsubst $(SRCDIR)/%.c,$(BUILDDIR)/%.o,$(EDITOR_ONLY)),$(OBJS))
 
-.PHONY: all clean debug net plugins test fuzz gittest bench install uninstall FORCE
+.PHONY: portable-test all clean debug net plugins test fuzz gittest bench install uninstall FORCE
 
 all: $(BUILDDIR) $(TARGET)
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
 
+# Native .so plugins (allow_legacy_native) call forge_* functions that live
+# in the forge binary, so it has to export its symbols to them.
+EXPORT_LDFLAGS ?= -rdynamic
+
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl
+	$(CC) $(CFLAGS) -o $@ $^ $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl $(EXPORT_LDFLAGS)
 
 # Rebuild every object when the compiler flags change (e.g. libgit2 toggled).
 # Without this, `make` after installing libgit2 said "Nothing to be done" and
@@ -157,11 +184,18 @@ uninstall:
 
 # ── Test suite ────────────────────────────────────────────────
 test: $(BUILDDIR) $(TEST_OBJS)
-	$(CC) $(CFLAGS) -o $(BUILDDIR)/test_forge $(TESTDIR)/test_main.c $(TEST_OBJS) $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl
+	$(CC) $(CFLAGS) -o $(BUILDDIR)/test_forge $(TESTDIR)/test_main.c $(TEST_OBJS) $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl $(EXPORT_LDFLAGS)
 	@echo "════════════════════════════════════════════════"
 	@echo "  Running Forge C core tests"
 	@echo "════════════════════════════════════════════════"
 	@$(BUILDDIR)/test_forge
+
+# The same tests with the non-Linux code paths (no inotify, pipe2,
+# /proc/self, MSG_NOSIGNAL or SOCK_CLOEXEC), so they are checked on Linux too.
+portable-test:
+	$(MAKE) clean
+	$(MAKE) test EXTRA_CFLAGS=-DFORGE_FORCE_PORTABLE
+	$(MAKE) clean
 
 # ── Sanitizer tests: piece-tree differential fuzz, IPC framing, LSP JSON parser
 SAN = -std=c11 -D_GNU_SOURCE -g -fsanitize=address,undefined
@@ -178,8 +212,8 @@ fuzz: $(BUILDDIR)
 	$(BUILDDIR)/palette_test
 	$(CC) $(SAN) $(filter -D% -I%,$(CFLAGS)) -o $(BUILDDIR)/test_forge_san \
 	    $(TESTDIR)/test_main.c $(filter-out $(EDITOR_ONLY),$(SRCS)) \
-	    $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl
-	ASAN_OPTIONS=detect_leaks=1 $(BUILDDIR)/test_forge_san
+	    $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) -ldl $(EXPORT_LDFLAGS)
+	ASAN_OPTIONS=detect_leaks=$(LEAK_CHECK) $(BUILDDIR)/test_forge_san
 	$(CC) $(SAN) $(filter -D% -I%,$(CFLAGS)) -o $(BUILDDIR)/syntax_inc_test \
 	    $(TESTDIR)/test_syntax_incremental.c $(SRCDIR)/syntax.c $(TREE_SITTER_LDFLAGS)
 	$(BUILDDIR)/syntax_inc_test

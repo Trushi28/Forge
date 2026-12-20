@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "loclist.h"
+#include "compat.h"
 #include "input.h"
 #include "utf8.h"
 #include <errno.h>
@@ -177,8 +178,8 @@ int loclist_search(LocList *ll, const char *root, const char *pattern,
     argv[a] = NULL;
 
     int out[2], errp[2];
-    if (pipe2(out, O_CLOEXEC) != 0) return -1;
-    if (pipe2(errp, O_CLOEXEC) != 0) { close(out[0]); close(out[1]); return -1; }
+    if (forge_pipe_cloexec(out) != 0) return -1;
+    if (forge_pipe_cloexec(errp) != 0) { close(out[0]); close(out[1]); return -1; }
     pid_t pid = fork();
     if (pid < 0) {
         close(out[0]); close(out[1]); close(errp[0]); close(errp[1]);

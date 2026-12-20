@@ -174,7 +174,8 @@ static void filter_files(PaletteState *ps) {
 static void filter_pick(PaletteState *ps) {
     const char *query = ps->input;
     int n = 0;
-    if (query[0] == '\0') {          /* no query: the editor's order */
+    /* No query, or the editor already searched for it: the editor's order. */
+    if (query[0] == '\0' || ps->pick_server_query) {
         for (int i = 0; i < ps->pick_count && n < PALETTE_MAX_FILES; i++)
             ps->filtered[n++] = i;
     } else {
@@ -224,6 +225,8 @@ void palette_open_pick(PaletteState *ps, const char *title, const char *empty,
     ps->pick_ctx = ctx;
     ps->pick_loading = true;
     ps->wants_symbols = false;
+    ps->wants_workspace_symbols = false;
+    ps->pick_server_query = false;
     snprintf(ps->pick_title, sizeof(ps->pick_title), "%s", title ? title : "Pick");
     snprintf(ps->pick_empty, sizeof(ps->pick_empty), "%s", empty ? empty : "Nothing to pick");
 }
@@ -233,6 +236,15 @@ void palette_pick_add(PaletteState *ps, const char *label, const char *detail) {
     PalettePickItem *it = &ps->pick_items[ps->pick_count++];
     snprintf(it->label, sizeof(it->label), "%s", label ? label : "");
     snprintf(it->detail, sizeof(it->detail), "%s", detail ? detail : "");
+}
+
+void palette_pick_reset(PaletteState *ps, const char *empty) {
+    ps->pick_count = 0;
+    ps->filtered_count = 0;
+    ps->selected = 0;
+    ps->scroll_offset = 0;
+    ps->pick_loading = true;
+    if (empty) snprintf(ps->pick_empty, sizeof(ps->pick_empty), "%s", empty);
 }
 
 void palette_pick_done(PaletteState *ps) {
@@ -337,6 +349,14 @@ bool palette_handle_key(PaletteState *ps, int key) {
                     palette_open_pick(ps, "Symbols", "Waiting for the language server\xe2\x80\xa6",
                                       NULL, NULL);
                     ps->wants_symbols = true;   /* main.c requests and fills the list */
+                    return true;
+                }
+                if (key == '#' && ps->mode == PALETTE_COMMANDS) {
+                    palette_open_pick(ps, "Workspace Symbols",
+                                      "Type a name to search the whole project", NULL, NULL);
+                    ps->pick_loading = false;
+                    ps->wants_workspace_symbols = true;   /* lspui.c searches as you type */
+                    ps->pick_server_query = true;
                     return true;
                 }
                 if (key == '>') {
@@ -592,8 +612,8 @@ void palette_render(PaletteState *ps, ForgeTheme *theme,
                 border_c.r, border_c.g, border_c.b,
                 popup_fg.r, popup_fg.g, popup_fg.b);
     else if (ps->mode == PALETTE_PICK)
-        BPRINTF("\x1b[38;2;%u;%u;%um@ \x1b[38;2;%u;%u;%um",
-                border_c.r, border_c.g, border_c.b,
+        BPRINTF("\x1b[38;2;%u;%u;%um%c \x1b[38;2;%u;%u;%um", border_c.r, border_c.g, border_c.b,
+                ps->pick_server_query ? '#' : '@',
                 popup_fg.r, popup_fg.g, popup_fg.b);
     else
         BPRINTF("⌘ ");

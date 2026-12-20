@@ -23,11 +23,14 @@
 #include "../core/lsp.h"
 #include "../core/utf8.h"
 #include "../core/config.h"
+#include "../core/setup.h"
+#include "../core/registry.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* ═══════════════════════════════════════════════════════════════
@@ -877,6 +880,93 @@ static void test_config_keys_section(void) {
     CHECK(strstr(cfg.load_warning, "Ctrl+Shift"), "the refused key is reported");
 }
 
+static void test_config_leader_and_commit_hook(void) {
+    ForgeConfig cfg;
+    config_default(&cfg);
+    ASSERT_EQ_INT(cfg.leader_timeout, 1000);
+    config_load_string(&cfg,
+        "[keys]\n"
+        "\"leader+f\" = \"Fuzzy File Finder\"\n"   /* before the leader line: still fine */
+        "leader = \"Alt+Space\"\n"
+        "leader_timeout = 1500\n"
+        "\"leader+F\" = \"Toggle Explorer\"\n"
+        "\"leader+F2\" = \"none\"\n"
+        "\"leader+f\" = \"Split Right\"\n"
+        "[hooks]\n"
+        "on_git_commit = \"make test\"\n");
+    ASSERT_EQ_INT(cfg.leader_key, KEY_ALT(' '));
+    ASSERT_EQ_INT(cfg.leader_timeout, 1500);
+    ASSERT_EQ_INT(cfg.leader_count, 3);
+    ASSERT_EQ_INT(cfg.leader_keys[0].key, 'f');
+    CHECK(!strcmp(cfg.leader_keys[0].command, "Split Right"), "a later chord replaces an earlier one");
+    ASSERT_EQ_INT(cfg.leader_keys[1].key, 'F');
+    ASSERT_EQ_INT(cfg.leader_keys[2].key, KEY_F2);
+    ASSERT_EQ_INT(cfg.key_count, 0);
+    CHECK(!strcmp(cfg.hook_on_git_commit, "make test"), "on_git_commit read");
+    CHECK(cfg.load_warning[0] == '\0', "no warning for a good file");
+
+    config_default(&cfg);
+    config_load_string(&cfg, "[keys]\nleader = \"Ctrl+Shift+Q\"\nleader_timeout = 5\n");
+    ASSERT_EQ_INT(cfg.leader_key, 0);
+    CHECK(strstr(cfg.load_warning, "leader"), "a bad leader key is reported");
+}
+
+static void test_hook_env_and_cwd(void) {
+    char dir[] = "/tmp/forge-hook-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL, "temp dir");
+    const char *env[] = {"FORGE_COMMIT=abc1234", "FORGE_COMMIT_MESSAGE=it's \"quoted\"", NULL};
+    plugin_run_hook_env("printf '%s|%s' \"$FORGE_COMMIT\" \"$FORGE_COMMIT_MESSAGE\" > hook.out",
+                        NULL, dir, env);
+    char path[256], got[128] = "";
+    snprintf(path, sizeof(path), "%s/hook.out", dir);
+    for (int i = 0; i < 100 && !got[0]; i++) {
+        usleep(20000);
+        FILE *f = fopen(path, "r");
+        if (f) { size_t n = fread(got, 1, sizeof(got) - 1, f); got[n] = '\0'; fclose(f); }
+    }
+    CHECK(!strcmp(got, "abc1234|it's \"quoted\""), "hook ran in cwd with the variables set");
+    unlink(path);
+    rmdir(dir);
+}
+
+static void test_setup_profile(void) {
+    CHECK(setup_valid_handle("ann_b-2.x"), "handle chars");
+    CHECK(!setup_valid_handle("") && !setup_valid_handle("a b") && !setup_valid_handle("a\"b"),
+          "bad handles refused");
+    CHECK(setup_valid_guild("C Wizards"), "a guild name may have spaces");
+    CHECK(!setup_valid_guild("a\"b") && !setup_valid_guild("a\\b") && !setup_valid_guild("a\nb"),
+          "quotes, backslashes and control characters refused");
+    CHECK(setup_valid_color("Teal") && setup_valid_color("#1a2B3c"), "names and #rrggbb");
+    CHECK(!setup_valid_color("#12345") && !setup_valid_color("chartreuse"), "bad colours refused");
+    ASSERT_EQ_INT(setup_parse_port("9876"), 9876);
+    ASSERT_EQ_INT(setup_parse_port("80"), 0);
+    ASSERT_EQ_INT(setup_parse_port("70000"), 0);
+    ASSERT_EQ_INT(setup_parse_port("12ab"), 0);
+
+    char dir[] = "/tmp/forge-setup-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL, "temp dir");
+    char path[256];
+    snprintf(path, sizeof(path), "%s/nested/forge/profile.toml", dir);
+    SetupProfile p = {.handle = "ann", .guild = "C Wizards", .color = "#00ff88", .port = 9100};
+    ASSERT_EQ_INT(setup_write_profile(path, &p), 0);
+    SetupProfile back = {.port = 1};
+    setup_read_profile(path, &back);
+    CHECK(!strcmp(back.handle, "ann") && !strcmp(back.guild, "C Wizards") &&
+          !strcmp(back.color, "#00ff88") && back.port == 9100, "profile reads back");
+    SetupProfile bad = p;
+    snprintf(bad.handle, sizeof(bad.handle), "no spaces");
+    CHECK(setup_write_profile(path, &bad) != 0, "an invalid profile is not written");
+    setup_read_profile(path, &back);
+    CHECK(!strcmp(back.handle, "ann"), "the old file is left alone");
+    unlink(path);
+    char sub[256];
+    snprintf(sub, sizeof(sub), "%s/nested/forge", dir);
+    rmdir(sub);
+    snprintf(sub, sizeof(sub), "%s/nested", dir);
+    rmdir(sub);
+    rmdir(dir);
+}
+
 static char worker_insert_result[1025];
 
 static void capture_worker_insert(const char *text, size_t len) {
@@ -946,6 +1036,117 @@ static void test_plugin_worker_event_and_notify(void) {
     } else {
         unsetenv("XDG_CONFIG_HOME");
     }
+}
+
+/* Build `code` as a worker in dir/forge/plugins/<name>.forge-plugin. */
+static void build_test_worker(const char *dir, const char *name, const char *code) {
+    char source[512];
+    snprintf(source, sizeof(source), "%s/%s.c", dir, name);
+    FILE *f = fopen(source, "w");
+    ASSERT_NOT_NULL(f);
+    fputs(code, f);
+    fclose(f);
+    char *args[] = {"plugin", "build", source};
+    ASSERT_EQ_INT(plugin_cli(3, args), 0);
+    unlink(source);
+}
+
+static void test_plugin_worker_restart_after_crash(void) {
+    if (!plugin_worker_sandbox_available()) {
+        puts("SKIP — Bubblewrap namespaces are unavailable in this environment");
+        tests_skipped++;
+        return;
+    }
+    char dir[] = "/tmp/forge-restart-test-XXXXXX";
+    ASSERT_NOT_NULL(mkdtemp(dir));
+    const char *old_xdg_value = getenv("XDG_CONFIG_HOME");
+    char *old_xdg = old_xdg_value ? strdup(old_xdg_value) : NULL;
+    ASSERT_EQ_INT(setenv("XDG_CONFIG_HOME", dir, 1), 0);
+    build_test_worker(dir, "crashy", "int main(void) { return 3; }\n");
+    build_test_worker(dir, "polite", "int main(void) { return 0; }\n");
+
+    PluginHost host;
+    RenderState render = {0};
+    EditorContext context = {0};
+    context.render = &render;
+    plugin_host_init(&host);
+    plugin_set_editor_context(&context);
+    plugin_set_restart_delay_ms(20);
+    char plugin_dir[512];
+    snprintf(plugin_dir, sizeof(plugin_dir), "%s/forge/plugins", dir);
+    ASSERT_EQ_INT(plugin_workers_load_dir(&host, plugin_dir), 2);
+
+    PluginWorker *crashy = NULL, *polite = NULL;
+    for (int i = 0; i < host.worker_count; i++) {
+        if (strstr(host.workers[i].name, "crashy")) crashy = &host.workers[i];
+        if (strstr(host.workers[i].name, "polite")) polite = &host.workers[i];
+    }
+    ASSERT_NOT_NULL(crashy);
+    ASSERT_NOT_NULL(polite);
+    for (int i = 0; i < 1500 && !crashy->disabled; i++) {
+        usleep(1000);
+        plugin_workers_poll(&host);
+    }
+    CHECK(crashy->disabled, "a worker that keeps crashing is turned off");
+    CHECK(crashy->restarts_ms[2] != 0, "it was restarted three times first");
+    CHECK(strstr(render.status_msg, "keeps crashing") != NULL, "the user is told");
+    CHECK(!polite->running && !polite->crashed && !polite->disabled,
+          "a worker that exits with status 0 is not restarted");
+
+    plugin_set_restart_delay_ms(0);
+    plugin_host_free(&host);
+    plugin_set_editor_context(NULL);
+    char path[768];
+    const char *names[] = {"crashy", "polite"};
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof(path), "%s/%s.forge-plugin", plugin_dir, names[i]);
+        unlink(path);
+    }
+    rmdir(plugin_dir);
+    snprintf(path, sizeof(path), "%s/forge", dir);
+    rmdir(path);
+    rmdir(dir);
+    if (old_xdg) {
+        setenv("XDG_CONFIG_HOME", old_xdg, 1);
+        free(old_xdg);
+    } else {
+        unsetenv("XDG_CONFIG_HOME");
+    }
+}
+
+static void test_registry_parsing(void) {
+    const char *md =
+        "# Forge plugin list\n\nSome | text with a pipe that is not a row\n\n"
+        "| name | repo | description | permissions |\n"
+        "|------|------|-------------|-------------|\n"
+        "| autopairs | https://github.com/a/b | Closes brackets | edit |\n"
+        "|  `linter`  | [repo](https://github.com/c/d) | Runs \x1b[31mlint\x1b[0m | read, status |\n"
+        "| insecure | http://example.com/x | plain http is dropped | edit |\n"
+        "| short | https://x.y |\n";
+    RegistryEntry e[8];
+    int n = registry_parse(md, e, 8);
+    ASSERT_EQ_INT(n, 2);
+    ASSERT_EQ_STR(e[0].name, "autopairs");
+    ASSERT_EQ_STR(e[0].repo, "https://github.com/a/b");
+    ASSERT_EQ_STR(e[0].permissions, "edit");
+    ASSERT_EQ_STR(e[1].name, "linter");
+    ASSERT_EQ_STR(e[1].repo, "https://github.com/c/d");
+    CHECK(!strchr(e[1].description, '\x1b'), "escape codes from the list are removed");
+    CHECK(e[0].listed && registry_matches(&e[1], "LINT") && !registry_matches(&e[0], "lint"),
+          "matching is case-insensitive over name and description");
+
+    const char *gh =
+        "{\"total_count\":3,\"items\":["
+        "{\"id\":1,\"name\":\"forge-todo\",\"full_name\":\"ann/forge-todo\",\"owner\":{\"login\":\"ann\","
+        "\"html_url\":\"https://github.com/ann\"},\"html_url\":\"https://github.com/ann/forge-todo\","
+        "\"description\":\"TODO panel\"},"
+        "{\"id\":2,\"name\":\"x\",\"full_name\":\"bad name/x\",\"description\":null},"
+        "{\"id\":3,\"name\":\"nodesc\",\"full_name\":\"bob/nodesc\",\"description\":null}]}";
+    n = registry_parse_github(gh, e, 8);
+    ASSERT_EQ_INT(n, 2);
+    ASSERT_EQ_STR(e[0].repo, "https://github.com/ann/forge-todo");
+    ASSERT_EQ_STR(e[0].description, "TODO panel");
+    CHECK(!e[0].listed && e[1].description[0] == '\0', "GitHub results are unlisted");
 }
 
 static void test_buffer_total_len(void) {
@@ -1375,6 +1576,15 @@ int main(void) {
     RUN_TEST(test_forgescript_syntax_error);
     RUN_TEST(test_forgescript_nonexistent_file);
     RUN_TEST(test_forgescript_two_scripts);
+    RUN_TEST(test_config_leader_and_commit_hook);
+    RUN_TEST(test_hook_env_and_cwd);
+    RUN_TEST(test_setup_profile);
+    RUN_TEST(test_plugin_worker_restart_after_crash);
+    RUN_TEST(test_registry_parsing);
+    RUN_TEST(test_example_scripts);
+    RUN_TEST(test_example_worker_doc_stats);
+    RUN_TEST(test_example_native_panel);
+    RUN_TEST(test_config_default_path_follows_xdg);
 
     run_feature_tests();
 

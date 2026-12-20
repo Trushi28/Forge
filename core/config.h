@@ -39,6 +39,12 @@ typedef struct {
 #define FORGE_MAX_KEYBINDS 64
     struct { int key; char name[32]; char command[96]; } keys[FORGE_MAX_KEYBINDS];
     int   key_count;
+    /* [keys] leader = "Alt+Space", then "leader+f" = "<command>": the leader
+       key, then one more key within leader_timeout ms. */
+    int   leader_key;
+    int   leader_timeout;
+    struct { int key; char name[40]; char command[96]; } leader_keys[FORGE_MAX_KEYBINDS];
+    int   leader_count;
     char  load_warning[200];    /* first problem found in the files, shown once */
 
     /* [lsp] */
@@ -57,11 +63,13 @@ typedef struct {
     char  guild_name[128];
     char  guild_color[32];
     bool  guild_announce_lan;
+    int   guild_away_after;     /* seconds without a key before "away"; 0 = never */
 
     /* [hooks] */
     char  hook_on_save[256];
     char  hook_on_open[256];
     char  hook_on_close[256];
+    char  hook_on_git_commit[256];
 
     /* [lang.<id>] — per-language overrides (see lang.h for ids) */
     LangConfig langs[FORGE_MAX_LANGS];
@@ -126,7 +134,8 @@ bool config_final_newline(const ForgeConfig *cfg, const char *lang_id);
 /* Load config from a string (used by tests). */
 void config_load_string(ForgeConfig *cfg, const char *text);
 
-/* Get the default config path (~/.config/forge/config.toml) */
+/* Get the default config path: $XDG_CONFIG_HOME/forge/config.toml when
+   XDG_CONFIG_HOME is absolute, else ~/.config/forge/config.toml */
 const char *config_default_path(void);
 
 #endif

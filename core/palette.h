@@ -91,6 +91,8 @@ typedef struct {
     void           *pick_ctx;
     bool            pick_loading;     /* items are still on their way */
     bool            wants_symbols;    /* '@' typed: the editor should fill the list */
+    bool            wants_workspace_symbols; /* '#' typed: the editor searches the project */
+    bool            pick_server_query; /* the editor filters (asks a server) as you type */
 } PaletteState;
 
 /* ── API ────────────────────────────────────────────────────── */
@@ -115,6 +117,8 @@ void palette_open_pick(PaletteState *ps, const char *title, const char *empty,
                        PalettePickFn fn, void *ctx);
 void palette_pick_add(PaletteState *ps, const char *label, const char *detail);
 void palette_pick_done(PaletteState *ps);
+/* Empty the pick list (keeping what was typed) before new items arrive. */
+void palette_pick_reset(PaletteState *ps, const char *empty);
 
 /* Render overlay */
 void palette_render(PaletteState *ps, ForgeTheme *theme,

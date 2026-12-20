@@ -1,4 +1,5 @@
 #include "recovery.h"
+#include "compat.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -14,8 +15,8 @@ bool file_stamp(const char *path, FileStamp *st) {
     struct stat sb;
     if (!path || !path[0] || stat(path, &sb) != 0) return false;
     st->valid = true;
-    st->mtime_sec = (int64_t)sb.st_mtim.tv_sec;
-    st->mtime_nsec = sb.st_mtim.tv_nsec;
+    st->mtime_sec = (int64_t)FORGE_ST_MTIM(sb).tv_sec;
+    st->mtime_nsec = FORGE_ST_MTIM(sb).tv_nsec;
     st->size = sb.st_size;
     st->ino = sb.st_ino;
     return true;

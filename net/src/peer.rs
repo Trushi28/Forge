@@ -104,6 +104,9 @@ pub enum PeerMsg {
         from: String,
         guild: String,
         file: String,
+        /// No keypress in their editor for a while; older peers leave it out
+        #[serde(default)]
+        away: bool,
     },
 
     #[serde(rename = "CHAT")]
@@ -121,6 +124,8 @@ pub enum PeerMsg {
         from: String,
         file: String,
         line: i32,
+        #[serde(flatten)]
+        detail: crate::guild::PingDetail,
     },
 
     #[serde(rename = "FILE_OFFER")]
@@ -235,6 +240,7 @@ impl PeerRuntime {
                     from,
                     guild,
                     file: String::new(),
+                    away: false,
                 };
                 if let Err(error) = runtime.send_to_addr(&addr, message).await {
                     eprintln!("forge-net: direct invite probe failed: {error}");
@@ -272,6 +278,31 @@ impl PeerRuntime {
         }
     }
 
+    /// Tell every known peer and trusted contact that we are here (and
+    /// whether we are away). Sent by the heartbeat and when "away" changes.
+    pub async fn send_presence(&self) {
+        let (from, guild, away, mut handles) = {
+            let gs = self.guild_state.lock().await;
+            let known: Vec<String> = gs.peers.iter().map(|p| p.handle.clone()).collect();
+            (gs.my_handle.clone(), gs.guild_name.clone(), gs.my_away, known)
+        };
+        // Trusted contacts too: after a restart they are not in the
+        // peer list until they are heard from.
+        for h in self.contacts.lock().await.reachable() {
+            if !handles.contains(&h) {
+                handles.push(h);
+            }
+        }
+        let msg = PeerMsg::Presence { from, guild, file: String::new(), away };
+        for handle in handles {
+            let runtime = self.clone();
+            let msg = msg.clone();
+            tokio::spawn(async move {
+                let _ = runtime.send_to_handle(&handle, msg).await;
+            });
+        }
+    }
+
     /// Heartbeat and expiry: announce ourselves every 30 s; a peer silent for
     /// 100 s is reported offline and its co-editing sessions end.
     pub fn spawn_presence_tasks(&self) {
@@ -280,26 +311,7 @@ impl PeerRuntime {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             loop {
                 tick.tick().await;
-                let (from, guild, mut handles) = {
-                    let gs = runtime.guild_state.lock().await;
-                    let known: Vec<String> = gs.peers.iter().map(|p| p.handle.clone()).collect();
-                    (gs.my_handle.clone(), gs.guild_name.clone(), known)
-                };
-                // Trusted contacts too: after a restart they are not in the
-                // peer list until they are heard from.
-                for h in runtime.contacts.lock().await.reachable() {
-                    if !handles.contains(&h) {
-                        handles.push(h);
-                    }
-                }
-                let msg = PeerMsg::Presence { from, guild, file: String::new() };
-                for handle in handles {
-                    let runtime = runtime.clone();
-                    let msg = msg.clone();
-                    tokio::spawn(async move {
-                        let _ = runtime.send_to_handle(&handle, msg).await;
-                    });
-                }
+                runtime.send_presence().await;
             }
         });
         let runtime = self.clone();
@@ -585,13 +597,16 @@ pub(crate) async fn handle_peer_msg(
 
 async fn handle_peer_msg_inner(msg: PeerMsg, runtime: &PeerRuntime, authenticated_peer: &str) {
     match msg {
-        PeerMsg::Presence { from, guild, file } => {
+        PeerMsg::Presence { from, guild, file, away } => {
             // Online/offline events come from mark_heard and the expiry task.
-            runtime
-                .guild_state
-                .lock()
-                .await
-                .add_or_update_peer(from, guild, String::new(), file);
+            let changed = {
+                let mut gs = runtime.guild_state.lock().await;
+                gs.add_or_update_peer(from.clone(), guild, String::new(), file);
+                gs.set_peer_away(&from, away)
+            };
+            if changed {
+                let _ = runtime.events.send(OutgoingMsg::PeerAway { handle: from, away });
+            }
         }
         PeerMsg::Chat { from, text } => {
             runtime
@@ -609,16 +624,21 @@ async fn handle_peer_msg_inner(msg: PeerMsg, runtime: &PeerRuntime, authenticate
                 .add_dm(from.clone(), text.clone());
             let _ = runtime.events.send(OutgoingMsg::DmRecv { from, text });
         }
-        PeerMsg::Ping { from, file, line } => {
+        PeerMsg::Ping { from, mut file, line, detail } => {
+            crate::guild::truncate_utf8(&mut file, crate::guild::PING_MAX_FILE);
+            let detail = detail.capped();
             runtime.guild_state.lock().await.add_ping(
                 from.clone(),
                 file.clone(),
                 line,
-                String::new(),
+                detail.clone(),
             );
-            let _ = runtime
-                .events
-                .send(OutgoingMsg::PingRecv { from, file, line });
+            let _ = runtime.events.send(OutgoingMsg::PingRecv {
+                from,
+                file,
+                line,
+                detail,
+            });
         }
         PeerMsg::FileOffer {
             from,

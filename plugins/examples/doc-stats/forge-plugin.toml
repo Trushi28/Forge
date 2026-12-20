@@ -1,0 +1,7 @@
+name = "doc-stats"
+version = "1.0.0"
+description = "A panel with line, word and byte counts, and the same for the selection"
+kind = "worker"
+entry = "doc-stats.forge-plugin"
+min_forge = "0.2"
+permissions = ["read", "panel"]

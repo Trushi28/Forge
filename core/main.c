@@ -40,7 +40,10 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "compat.h"
+#ifdef FORGE_HAVE_INOTIFY
 #include <sys/inotify.h>
+#endif
 #include <sys/stat.h>
 #include <libgen.h>
 
@@ -49,6 +52,7 @@ extern Arena *session_arena;
 #include "editor.h"
 #include "netjson.h"
 #include "collab.h"
+#include "setup.h"
 #include "guildui.h"
 #include "lspui.h"
 
@@ -817,11 +821,16 @@ static void configure_render_views(int rows, int cols) {
 /* Watch the config folder, so config.toml and layout.toml edits (including
    editors that save by rename) both trigger a reload check. */
 static int watch_config_dir(int fd) {
+#ifdef FORGE_HAVE_INOTIFY
   char dir[PATH_MAX];
   snprintf(dir, sizeof(dir), "%s", config_default_path());
   char *slash = strrchr(dir, '/');
   if (slash) *slash = '\0';
   return inotify_add_watch(fd, dir, IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+#else
+  (void)fd;
+  return -1;
+#endif
 }
 
 static void refresh_render_views_from_config(void) {
@@ -1117,6 +1126,50 @@ static bool run_user_binding(int key) {
   return false;
 }
 
+/* [keys] leader = "<key>" and "leader+<key>" = "<command>". After the
+   leader, the next key (within leader_timeout ms) picks the command; mouse
+   and focus events do not count. Returns true if the key was used. */
+static bool g_leader_pending;
+static struct timespec g_leader_at;
+
+static bool run_leader(int key) {
+  if (!E.cfg.leader_key) return false;
+  if (key == KEY_FOCUS_IN || key == KEY_FOCUS_OUT ||
+      (key >= KEY_MOUSE_LEFT && key <= KEY_MOUSE_UP))
+    return false;
+  if (!g_leader_pending) {
+    if (key != E.cfg.leader_key) return false;
+    g_leader_pending = true;
+    get_time(&g_leader_at);
+    render_set_status(&E.render, "Leader: press a key (Esc cancels)");
+    return true;
+  }
+  g_leader_pending = false;
+  if (ms_since(&g_leader_at) > E.cfg.leader_timeout) {
+    render_set_status(&E.render, "");
+    return false;                 /* too late: an ordinary key */
+  }
+  if (key == KEY_ESC) {
+    render_set_status(&E.render, "Leader cancelled");
+    return true;
+  }
+  for (int i = 0; i < E.cfg.leader_count; i++) {
+    if (E.cfg.leader_keys[i].key != key) continue;
+    const char *cmd = E.cfg.leader_keys[i].command;
+    render_set_status(&E.render, "");
+    if (!strcasecmp(cmd, "none")) return true;
+    PaletteCommand *pc = find_palette_command(cmd);
+    if (!pc || !pc->action)
+      render_set_status(&E.render, "[keys] %s: no command named \"%s\" (see Ctrl+P)",
+                        E.cfg.leader_keys[i].name, cmd);
+    else
+      pc->action(pc->ctx);
+    return true;
+  }
+  render_set_status(&E.render, "Leader: nothing is bound to that key");
+  return true;
+}
+
 /* One message about a bad config, or NULL. Written to `out`. */
 static bool config_problem(char *out, size_t cap) {
   if (E.cfg.load_warning[0]) {
@@ -1134,6 +1187,18 @@ static bool config_problem(char *out, size_t cap) {
                E.cfg.keys[i].name, cmd);
       return true;
     }
+  }
+  for (int i = 0; i < E.cfg.leader_count; i++) {
+    const char *cmd = E.cfg.leader_keys[i].command;
+    if (strcasecmp(cmd, "none") && !find_palette_command(cmd)) {
+      snprintf(out, cap, "[keys] %s: no command named \"%s\" (see Ctrl+P)",
+               E.cfg.leader_keys[i].name, cmd);
+      return true;
+    }
+  }
+  if (E.cfg.leader_count > 0 && !E.cfg.leader_key) {
+    snprintf(out, cap, "[keys] leader+... bindings need a leader key, e.g. leader = \"Alt+Space\"");
+    return true;
   }
   return false;
 }
@@ -1708,6 +1773,8 @@ void project_root(char *out, size_t cap) {
   snprintf(out, cap, "%s", start);
 }
 
+Rect editor_content_rect(void) { return g_content_rect; }
+
 /* Open path (absolute, or relative to root) at 1-based line/col. */
 bool goto_location(const char *root, const char *path, int line, int col) {
   char full[PATH_MAX];
@@ -1873,6 +1940,9 @@ static bool handle_prompt_extra(PromptResult res) {
     return true;
   case PK_INVITE_ACCEPT:
     if (res == PROMPT_RESULT_SUBMIT) invite_accept_submit(E.prompt.input);
+    return true;
+  case PK_PING_REPLY:
+    if (res == PROMPT_RESULT_SUBMIT) ping_reply_submit(E.prompt.input);
     return true;
   case PK_MACRO_TIMES:
     if (res == PROMPT_RESULT_SUBMIT) {
@@ -2438,7 +2508,7 @@ static void render_plugin_panel(Rect rc) {
 
 static bool panel_focusable(const char *id) {
   return !strcmp(id, "explorer") || !strcmp(id, "results") || !strcmp(id, "references") ||
-         !strcmp(id, "diagnostics") || !strcmp(id, "undo_history");
+         !strcmp(id, "diagnostics") || !strcmp(id, "undo_history") || !strcmp(id, "guild");
 }
 
 /* F6: editor → each visible focusable panel → editor */
@@ -2723,6 +2793,9 @@ static bool dock_click(int key, int row, int col) {
         E.problems.selected = idx;
         problems_open_selected();
       }
+    } else if (!strcmp(pw->id, "guild")) {
+      focus_panel("guild");
+      guild_panel_click(row);
     } else if (!strcmp(pw->id, "references")) {
       focus_panel("references");
     } else if (!strcmp(pw->id, "undo_history")) {
@@ -3235,6 +3308,13 @@ static void cmd_keyboard_shortcuts(void *ctx) {
     for (int i = 0; i < E.cfg.key_count; i++)
       KS_ADD("  %-26s %s\n", E.cfg.keys[i].name,
              !strcasecmp(E.cfg.keys[i].command, "none") ? "(unbound)" : E.cfg.keys[i].command);
+  }
+  if (E.cfg.leader_key && E.cfg.leader_count > 0) {
+    KS_ADD("\nLeader bindings (press the leader key, then the key)\n");
+    for (int i = 0; i < E.cfg.leader_count; i++)
+      KS_ADD("  %-26s %s\n", E.cfg.leader_keys[i].name,
+             !strcasecmp(E.cfg.leader_keys[i].command, "none") ? "(unbound)"
+                                                             : E.cfg.leader_keys[i].command);
   }
   KS_ADD("\nCommands (Ctrl+P)\n");
   for (int i = 0; i < E.palette.command_count; i++) {
@@ -4215,18 +4295,11 @@ static void cmd_zoom_pane(void *ctx)   { (void)ctx; toggle_pane_zoom(); }
 
 void cmd_guild_ping(void *ctx) {
   (void)ctx;
-  if (!E.ipc.connected) {
-    render_set_status(&E.render, "Not connected to forge-net");
-    return;
-  }
-  char json[512];
-  int len = snprintf(
-      json, sizeof(json),
-      "{\"type\":\"PING\",\"target\":\"all\",\"file\":\"%s\",\"line\":%d}",
-      E.filepath ? E.filepath : "", E.cy + 1);
-  ipc_send(&E.ipc, json, len);
-  render_set_status(&E.render, "Pinged all peers at line %d", E.cy + 1);
+  guild_send_ping(NULL);
 }
+static void cmd_ping_jump(void *ctx)   { (void)ctx; ping_action(PING_JUMP); }
+static void cmd_ping_reply(void *ctx)  { (void)ctx; ping_action(PING_CHAT); }
+static void cmd_ping_collab(void *ctx) { (void)ctx; ping_action(PING_COLLAB); }
 
 void cmd_guild_share(void *ctx) {
   (void)ctx;
@@ -5087,9 +5160,18 @@ static void git_commit_submit(const char *message) {
     return;
   }
   char err[256] = "", sha[8] = "";
-  if (git_commit_index(&E.git, message, sha, err, sizeof(err)))
+  if (git_commit_index(&E.git, message, sha, err, sizeof(err))) {
     render_set_status(&E.render, "Committed %s: %s", sha, message);
-  else
+    /* [hooks] on_git_commit runs in the work tree, with $FILE the current
+       file and FORGE_COMMIT / FORGE_COMMIT_MESSAGE set. */
+    if (E.cfg.hook_on_git_commit[0]) {
+      char commit_env[32], msg_env[600];
+      snprintf(commit_env, sizeof(commit_env), "FORGE_COMMIT=%s", sha);
+      snprintf(msg_env, sizeof(msg_env), "FORGE_COMMIT_MESSAGE=%s", message);
+      const char *env[] = {commit_env, msg_env, NULL};
+      plugin_run_hook_env(E.cfg.hook_on_git_commit, E.filepath, git_workdir(&E.git), env);
+    }
+  } else
     render_set_status(&E.render, "Commit failed: %s", err);
   git_after_change();
 }
@@ -5766,6 +5848,7 @@ static void print_usage(FILE *out) {
           "Usage: forge [options] [folder] [file[:line[:col]] ...]\n"
           "       forge plugin build <worker.c> [output]\n"
           "       forge plugin list | info NAME | install DIR | enable NAME | disable NAME | remove NAME\n"
+          "       forge plugin search TERM [--offline]\n"
           "\n"
           "Opens each file in its own tab (missing files are created on save).\n"
           "A folder becomes the working directory and opens in the explorer.\n"
@@ -5773,6 +5856,7 @@ static void print_usage(FILE *out) {
           "Options:\n"
           "  -h, --help       show this help and exit\n"
           "  -v, --version    print the version and exit\n"
+          "      --setup      set your Guild handle, guild, colour and port, then list who is on the LAN\n"
           "  +N               put the cursor on line N of the next file\n"
           "  --               treat the remaining arguments as file names\n"
           "\n"
@@ -6024,6 +6108,13 @@ int main(int argc, char **argv) {
       print_usage(stdout);
       return 0;
     }
+    if (!only_files && strcmp(a, "--setup") == 0) {
+      if (argc != 2) {
+        fprintf(stderr, "forge: --setup takes no other arguments\n");
+        return 2;
+      }
+      return forge_setup();
+    }
     if (!only_files && (strcmp(a, "-v") == 0 || strcmp(a, "--version") == 0)) {
       printf("forge %s\n", FORGE_VERSION);
       return 0;
@@ -6114,7 +6205,11 @@ int main(int argc, char **argv) {
   }
   E.soft_wrap = E.cfg.soft_wrap;
   E.goal_col = -1;
+#ifdef FORGE_HAVE_INOTIFY
   E.config_inotify_fd = inotify_init1(IN_NONBLOCK);
+#else
+  E.config_inotify_fd = -1;   /* elsewhere the config is polled (see the main loop) */
+#endif
   if (E.config_inotify_fd != -1) {
     E.config_watch_fd = watch_config_dir(E.config_inotify_fd);
   } else {
@@ -6271,6 +6366,9 @@ int main(int argc, char **argv) {
                       "Alt+K", cmd_signature_help, NULL);
   palette_add_command(&E.palette, "Go to Symbol", "Outline of this file (or type @ in the palette)",
                       "Alt+O", cmd_goto_symbol, NULL);
+  palette_add_command(&E.palette, "Go to Symbol in Project",
+                      "Search every file's symbols with the language server (or type # in the palette)",
+                      "", cmd_goto_workspace_symbol, NULL);
   palette_add_command(&E.palette, "Toggle Problems Panel", "Diagnostics from the language server",
                       "Alt+D", cmd_toggle_problems, NULL);
   palette_add_command(&E.palette, "Git", "All git actions", "Alt+G", cmd_git_menu, NULL);
@@ -6353,8 +6451,14 @@ int main(int argc, char **argv) {
                       "r", cmd_timeline_restore, NULL);
   palette_add_command(&E.palette, "Guild Panel", "Toggle guild panel", "Ctrl+G",
                       cmd_toggle_guild, NULL);
-  palette_add_command(&E.palette, "Ping", "Ping peers at cursor", "",
+  palette_add_command(&E.palette, "Ping", "Ping everyone at the cursor (:ping <peer> for one)", "",
                       cmd_guild_ping, NULL);
+  palette_add_command(&E.palette, "Ping: Jump to Location", "Open the file and line of the last ping",
+                      "Alt+Enter", cmd_ping_jump, NULL);
+  palette_add_command(&E.palette, "Ping: Reply", "Send a direct message to whoever pinged you",
+                      "", cmd_ping_reply, NULL);
+  palette_add_command(&E.palette, "Ping: Collab", "Offer this buffer to whoever pinged you",
+                      "", cmd_ping_collab, NULL);
   palette_add_command(&E.palette, "Share File", "Share file with guild", "",
                       cmd_guild_share, NULL);
   palette_add_command(&E.palette, "Collab", "Start collab session", "",
@@ -6503,7 +6607,7 @@ int main(int argc, char **argv) {
 
     /* Config hot-reload using inotify or fallback timer */
     if (E.config_inotify_fd != -1) {
-      char ibuf[4096] __attribute__ ((aligned(__alignof__(struct inotify_event))));
+      char ibuf[4096] __attribute__ ((aligned(8)));
       ssize_t ilen = read(E.config_inotify_fd, ibuf, sizeof(ibuf));
       if (ilen > 0) {
         bool workers_were_enabled = E.cfg.allow_plugin_workers;
@@ -6527,8 +6631,10 @@ int main(int argc, char **argv) {
         }
       }
     } else {
-      if (++E.config_poll_counter >= 200) {
-        E.config_poll_counter = 0;
+      /* No inotify (macOS, the BSDs): look at the files' times once a second. */
+      static struct timespec last_config_poll;
+      if (ms_since(&last_config_poll) >= 1000) {
+        get_time(&last_config_poll);
         bool workers_were_enabled = E.cfg.allow_plugin_workers;
         bool wrap_was = E.cfg.soft_wrap;
         if (config_poll_reload(&E.cfg)) {
@@ -6745,6 +6851,7 @@ int main(int argc, char **argv) {
                           E.render.viewport_row + E.render.height);
     }
 
+    workspace_symbols_tick();
     if (E.palette.visible) {
       palette_render(&E.palette, &E.theme, E.terminal_cols, E.term_rows);
     }
@@ -6757,6 +6864,7 @@ int main(int argc, char **argv) {
 
     /* Welcome screen (no-file splash) */
     render_welcome_screen();
+    ping_render();   /* over the welcome screen too: a ping can arrive with no file open */
 
 
     if (E.find.open && E.render.bottom_reserved_row > 0)
@@ -6798,6 +6906,7 @@ int main(int argc, char **argv) {
       }
       collab_send_cursor();
     }
+    guild_idle_tick();
     if (E.ipc.connected) {
       E.collab_ipc_was_connected = true;
     } else {
@@ -6825,6 +6934,7 @@ int main(int argc, char **argv) {
       continue;
     }
     plugin_note_input();
+    if (key != KEY_FOCUS_IN && key != KEY_FOCUS_OUT) guild_note_input();
 
     if (key == KEY_FOCUS_IN) {
       check_active_disk_state(true);
@@ -6867,6 +6977,13 @@ int main(int argc, char **argv) {
       /* Fall through to process the key normally */
     }
 
+    /* A ping box takes Esc (dismiss), Alt+Enter (jump) and clicks on its
+       buttons; every other key goes on to the editor. */
+    if (E.ping.visible && !E.palette.visible) {
+      if (ping_handle_key(key)) continue;
+      if (key == KEY_MOUSE_LEFT && ping_click(g_mouse_y + 1, g_mouse_x + 1)) continue;
+    }
+
     /* ── Palette takes priority ──────────────────────── */
     if (E.palette.visible) {
       palette_handle_key(&E.palette, key);
@@ -6903,6 +7020,9 @@ int main(int argc, char **argv) {
       E.render.full_redraw = true;
       continue;
     }
+
+    /* [keys] leader: the leader key waits for one more key. */
+    if (run_leader(key)) continue;
 
     /* [keys]: user bindings come before every built-in key, but not before
        a prompt or the palette, which own the keyboard while they are open. */
@@ -7006,6 +7126,9 @@ int main(int argc, char **argv) {
        consumes the key so editor commands do not also modify the document. */
     if (fire_selected_script_key(key)) continue;
     if (fire_script_key(key)) continue;
+
+    /* ── Guild panel keys (shared files) ─────────────── */
+    if (E.guild_panel_visible && focus_is("guild") && guild_panel_key(key)) continue;
 
     /* ── References panel keys ───────────────────────── */
     if (E.refs_panel_visible && focus_is("references")) {
@@ -7944,7 +8067,9 @@ int main(int argc, char **argv) {
   free(E.collab_snapshot);
   if (E.config_inotify_fd != -1) {
     if (E.config_watch_fd != -1) {
+#ifdef FORGE_HAVE_INOTIFY
       inotify_rm_watch(E.config_inotify_fd, E.config_watch_fd);
+#endif
     }
     close(E.config_inotify_fd);
   }

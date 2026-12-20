@@ -152,6 +152,36 @@ int main(void) {
     got = read(out[0], rd, sizeof(rd) - 1); assert(got > 0); rd[got] = 0;
     assert(strstr(rd, "\"newName\":\"new_name\"") && strstr(rd, "\"character\":2"));
 
+    /* 14. workspace/symbol: the request carries the query; both reply shapes
+          parse; a reply to an older query is dropped */
+    const char *init = "{\"id\":1,\"result\":{\"capabilities\":{\"workspaceSymbolProvider\":{\"resolveProvider\":false}}}}";
+    c.pending[0].id = 1; c.pending[0].type = LSP_RESP_INITIALIZE; c.pending_count = 1;
+    handle_message(&c, init, (int)strlen(init));
+    assert(c.caps.workspace_symbols);
+    while (read(out[0], rd, sizeof(rd)) > 0) {}          /* the "initialized" notification */
+    lsp_request_workspace_symbols(&c, "pars\"e");
+    got = read(out[0], rd, sizeof(rd) - 1); assert(got > 0); rd[got] = 0;
+    assert(strstr(rd, "workspace/symbol") && strstr(rd, "\"query\":\"pars\\\"e\""));
+    int old_id = c.wsymbols_request;
+    lsp_request_workspace_symbols(&c, "parse");
+    while (read(out[0], rd, sizeof(rd)) > 0) {}
+    char ws_reply[1024];
+    snprintf(ws_reply, sizeof ws_reply, "{\"id\":%d,\"result\":[{\"name\":\"stale\",\"kind\":12,"
+             "\"location\":{\"uri\":\"file:///old.c\"}}]}", old_id);
+    handle_message(&c, ws_reply, (int)strlen(ws_reply));
+    assert(!c.wsymbols_ready);
+    snprintf(ws_reply, sizeof ws_reply, "{\"id\":%d,\"result\":["
+             "{\"name\":\"parse_line\",\"kind\":12,\"containerName\":\"parser\",\"location\":{\"uri\":\"file:///src/p.c\","
+             "\"range\":{\"start\":{\"line\":41,\"character\":4},\"end\":{\"line\":41,\"character\":14}}}},"
+             "{\"name\":\"Parser\",\"kind\":23,\"location\":{\"uri\":\"file:///src/p.h\"}},"
+             "{\"name\":\"\",\"kind\":12,\"location\":{\"uri\":\"file:///x.c\"}},"
+             "{\"name\":\"no_location\",\"kind\":12}]}", c.wsymbols_request);
+    handle_message(&c, ws_reply, (int)strlen(ws_reply));
+    assert(c.wsymbols_ready && c.wsymbol_count == 2);
+    assert(strcmp(c.wsymbols[0].name, "parse_line") == 0 && c.wsymbols[0].line == 41 &&
+           c.wsymbols[0].col == 4 && strcmp(c.wsymbols[0].container, "parser") == 0);
+    assert(strcmp(c.wsymbols[1].uri, "file:///src/p.h") == 0 && c.wsymbols[1].line == 0);
+
     lsp_client_free_results(&c);
     close(out[0]); close(out[1]);
     puts("lsp json ok"); return 0;

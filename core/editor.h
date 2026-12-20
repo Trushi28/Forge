@@ -109,7 +109,6 @@ typedef struct {
   char hover_text[4096];
   int hover_row, hover_col;
 
-  int config_poll_counter;
   int config_inotify_fd;
   int config_watch_fd;
   bool lsp_did_open_sent;
@@ -136,10 +135,33 @@ typedef struct {
   char guild_peer_handles[32][64];
   char guild_peer_files[32][128];
   bool guild_peer_online[32];
+  bool guild_peer_away[32];
+  /* Files in the guild's shared pool (newest first), from GUILD_STATUS_RESP */
+  #define GUILD_SHARED_MAX 32
+  struct { char name[128]; char from[64]; long long size, time; } guild_shared[GUILD_SHARED_MAX];
+  int guild_shared_count;
+  int guild_shared_selected;
+  int guild_shared_row, guild_shared_first, guild_shared_shown; /* where the list was drawn */
+  /* "Away": no keypress for [guild] away_after seconds; forge-net tells the peers */
+  bool guild_away_sent;
+  struct timespec guild_last_input;
   #define GUILD_CHAT_LOG 12
   struct { char from[64]; char text[192]; bool dm; } guild_chat[GUILD_CHAT_LOG];
   int guild_chat_count;
   int guild_peer_handle_count;
+
+  /* The latest ping received: a box with Jump / Chat / Collab / Dismiss.
+     `from` stays set after the box is dismissed, for the palette commands. */
+  struct {
+    bool visible;
+    char from[64];
+    char file[512];
+    char branch[128];
+    char diag[512];
+    char context[2048];
+    int line, context_start;
+    int btn_row, btn_col[4], btn_w[4]; /* where the buttons were drawn */
+  } ping;
 
   /* Find / replace bar (Ctrl+F / Ctrl+H) */
   FindBar find;
@@ -239,6 +261,7 @@ enum {
   PK_MOVE_PANEL,        /* choice: dock side for a panel           */
   PK_RENAME,            /* text: new symbol name                   */
   PK_RENAME_CONFIRM,    /* choice: apply the previewed rename      */
+  PK_PING_REPLY,        /* text: direct message to whoever pinged  */
 };
 
 
@@ -272,6 +295,7 @@ int line_byte_col_from_lsp_utf16(Buffer *b, int row, int utf16_col);
 bool indent_with_spaces(void);
 int indent_width(void);
 bool goto_location(const char *root, const char *path, int line, int col);
+Rect editor_content_rect(void);              /* area left for the editor panes */
 void get_word_at_cursor(char *word, int max_len);
 void focus_panel(const char *id);
 bool focus_is(const char *id);
