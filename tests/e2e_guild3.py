@@ -156,7 +156,7 @@ def main():
     tm("kill-server")
     for u in USERS:
         tm("new-session", "-d", "-s", u, "-x", "110", "-y", "16", "-c", f"{ROOT}/work",
-           f"env HOME={home(u)} {FORGE}" + (" doc.txt" if u == "ann" else "")
+           f"env -u XDG_CONFIG_HOME HOME={home(u)} {FORGE}" + (" doc.txt" if u == "ann" else "")
            + f" 2>{ROOT}/{u}.forge.err")
         tm("set-option", "-t", u, "remain-on-exit", "on")   # keep a dead pane readable
     time.sleep(5)   # let presence settle
