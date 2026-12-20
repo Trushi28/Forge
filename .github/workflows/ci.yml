@@ -28,9 +28,15 @@ jobs:
     - name: Check the plugin sandbox can start
       run: |
         uname -r; cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true
+        # Mirror the host's /lib, /lib64, /bin layout, as core/plugin.c does:
+        # Ubuntu's /lib64 -> usr/lib64 holds the ELF loader, Arch's does not.
+        compat=()
+        for p in /lib /lib64 /bin /sbin; do
+          if [ -L "$p" ]; then compat+=(--symlink "$(readlink "$p")" "$p")
+          elif [ -d "$p" ]; then compat+=(--ro-bind "$p" "$p"); fi
+        done
         bwrap --unshare-all --die-with-parent --new-session \
-          --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 \
-          --symlink usr/bin /bin --ro-bind /etc /etc \
+          --ro-bind /usr /usr "${compat[@]}" --ro-bind /etc /etc \
           --proc /proc --dev /dev --tmpfs /tmp \
           --dir /plugin --ro-bind /usr/bin/true /plugin/worker \
           --chdir /tmp --clearenv --setenv PATH /usr/bin:/bin -- /plugin/worker

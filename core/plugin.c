@@ -26,24 +26,60 @@
 static PluginHost *g_plugin_host = NULL;
 static int g_worker_sandbox_state = -1;
 
+/* Top-level runtime paths differ between distributions: Arch has /lib64 ->
+   usr/lib, Debian and Ubuntu have /lib64 -> usr/lib64, and some systems have
+   a real /lib. The ELF interpreter is found through /lib64, so the sandbox
+   must reproduce the host's layout rather than assume one. */
+#define SANDBOX_MAX_ARGS 64
+
+static void sandbox_add_compat_path(const char **argv, int *n, char (*store)[PATH_MAX],
+                                    int *used, const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || *used >= 8 || *n > SANDBOX_MAX_ARGS - 4) return;
+    if (S_ISLNK(st.st_mode)) {
+        ssize_t len = readlink(path, store[*used], PATH_MAX - 1);
+        if (len <= 0) return;
+        store[*used][len] = '\0';
+        argv[(*n)++] = "--symlink";
+        argv[(*n)++] = store[(*used)++];
+        argv[(*n)++] = path;
+    } else if (S_ISDIR(st.st_mode)) {
+        argv[(*n)++] = "--ro-bind";
+        argv[(*n)++] = path;
+        argv[(*n)++] = path;
+    }
+}
+
 /* Run a worker with a private mount, PID, IPC, UTS and network namespace.
    Only the system runtime is readable; /tmp is the sole writable location. */
 static void exec_worker_sandboxed(const char *path) {
-    execlp("bwrap", "bwrap",
-           "--unshare-all", "--die-with-parent", "--new-session",
-           "--ro-bind", "/usr", "/usr",
-           "--symlink", "usr/lib", "/lib",
-           "--symlink", "usr/lib", "/lib64",
-           "--symlink", "usr/bin", "/bin",
-           "--ro-bind", "/etc", "/etc",
-           "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-           "--dir", "/plugin",
-           "--ro-bind", path, "/plugin/worker",
-           "--chdir", "/tmp", "--clearenv",
-           "--setenv", "HOME", "/tmp",
-           "--setenv", "TMPDIR", "/tmp",
-           "--setenv", "PATH", "/usr/bin:/bin",
-           "--", "/plugin/worker", (char *)NULL);
+    const char *argv[SANDBOX_MAX_ARGS + 32];
+    char links[8][PATH_MAX];
+    int used = 0, n = 0;
+    argv[n++] = "bwrap";
+    argv[n++] = "--unshare-all";
+    argv[n++] = "--die-with-parent";
+    argv[n++] = "--new-session";
+    argv[n++] = "--ro-bind"; argv[n++] = "/usr"; argv[n++] = "/usr";
+    sandbox_add_compat_path(argv, &n, links, &used, "/lib");
+    sandbox_add_compat_path(argv, &n, links, &used, "/lib64");
+    sandbox_add_compat_path(argv, &n, links, &used, "/bin");
+    sandbox_add_compat_path(argv, &n, links, &used, "/sbin");
+    argv[n++] = "--ro-bind"; argv[n++] = "/etc"; argv[n++] = "/etc";
+    argv[n++] = "--proc"; argv[n++] = "/proc";
+    argv[n++] = "--dev"; argv[n++] = "/dev";
+    argv[n++] = "--tmpfs"; argv[n++] = "/tmp";
+    argv[n++] = "--dir"; argv[n++] = "/plugin";
+    argv[n++] = "--ro-bind"; argv[n++] = path; argv[n++] = "/plugin/worker";
+    argv[n++] = "--chdir"; argv[n++] = "/tmp";
+    argv[n++] = "--clearenv";
+    argv[n++] = "--setenv"; argv[n++] = "HOME"; argv[n++] = "/tmp";
+    argv[n++] = "--setenv"; argv[n++] = "TMPDIR"; argv[n++] = "/tmp";
+    argv[n++] = "--setenv"; argv[n++] = "PATH"; argv[n++] = "/usr/bin:/bin";
+    argv[n++] = "--";
+    argv[n++] = "/plugin/worker";
+    argv[n] = NULL;
+    execvp("bwrap", (char *const *)argv);
 }
 
 bool plugin_worker_sandbox_available(void) {
