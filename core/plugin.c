@@ -50,11 +50,20 @@ static void sandbox_add_compat_path(const char **argv, int *n, char (*store)[PAT
     }
 }
 
-/* Run a worker with a private mount, PID, IPC, UTS and network namespace.
-   Only the system runtime is readable; /tmp is the sole writable location. */
-static void exec_worker_sandboxed(const char *path) {
+/* The argument vector is built in the parent, before fork(): the child runs
+   under resource limits (and, in sanitizer builds, cannot allocate), so it
+   must do nothing but exec. */
+typedef struct {
     const char *argv[SANDBOX_MAX_ARGS + 32];
     char links[8][PATH_MAX];
+} SandboxArgs;
+
+/* Describe a worker run with a private mount, PID, IPC, UTS and network
+   namespace. Only the system runtime is readable; /tmp is the sole writable
+   location. */
+static void sandbox_args_build(SandboxArgs *sa, const char *path) {
+    const char **argv = sa->argv;
+    char (*links)[PATH_MAX] = sa->links;
     int used = 0, n = 0;
     argv[n++] = "bwrap";
     argv[n++] = "--unshare-all";
@@ -79,7 +88,10 @@ static void exec_worker_sandboxed(const char *path) {
     argv[n++] = "--";
     argv[n++] = "/plugin/worker";
     argv[n] = NULL;
-    execvp("bwrap", (char *const *)argv);
+}
+
+static void exec_worker_sandboxed(const SandboxArgs *sa) {
+    execvp("bwrap", (char *const *)sa->argv);
 }
 
 bool plugin_worker_sandbox_available(void) {
@@ -88,11 +100,13 @@ bool plugin_worker_sandbox_available(void) {
         g_worker_sandbox_state = 0;
         return false;
     }
+    static SandboxArgs probe_args;
+    sandbox_args_build(&probe_args, "/usr/bin/true");
     pid_t pid = fork();
     if (pid == 0) {
         FILE *null = freopen("/dev/null", "w", stderr);
         (void)null;
-        exec_worker_sandboxed("/usr/bin/true");
+        exec_worker_sandboxed(&probe_args);
         _exit(127);
     }
     if (pid < 0) {
@@ -715,6 +729,8 @@ static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
     if (pipe2(from_child, O_CLOEXEC) != 0) {
         close(to_child[0]); close(to_child[1]); return false;
     }
+    static SandboxArgs worker_args;
+    sandbox_args_build(&worker_args, resolved_path);
     pid_t pid = fork();
     if (pid == 0) {
         struct rlimit cpu_limit = {30, 30};
@@ -733,7 +749,7 @@ static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
         long max_fd = sysconf(_SC_OPEN_MAX);
         if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
         for (int fd = STDERR_FILENO + 1; fd < max_fd; fd++) close(fd);
-        exec_worker_sandboxed(resolved_path);
+        exec_worker_sandboxed(&worker_args);
         _exit(127);
     }
     close(to_child[0]); close(from_child[1]);
