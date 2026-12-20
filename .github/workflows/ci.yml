@@ -21,7 +21,19 @@ jobs:
         # Ubuntu 24.04 blocks unprivileged user namespaces by default; the
         # plugin sandbox (and its tests) need them.
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-        bwrap --unshare-all --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin true
+
+    # Same flags as exec_worker_sandboxed() in core/plugin.c, with stderr
+    # visible, so a runner that cannot start the real sandbox says why here
+    # instead of surfacing later as a skipped test.
+    - name: Check the plugin sandbox can start
+      run: |
+        uname -r; cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true
+        bwrap --unshare-all --die-with-parent --new-session \
+          --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 \
+          --symlink usr/bin /bin --ro-bind /etc /etc \
+          --proc /proc --dev /dev --tmpfs /tmp \
+          --dir /plugin --ro-bind /usr/bin/true /plugin/worker \
+          --chdir /tmp --clearenv --setenv PATH /usr/bin:/bin -- /plugin/worker
 
     # ── Build C core (with git) ────────────────────────────────
     - name: Build core (with libgit2)
@@ -44,8 +56,12 @@ jobs:
     # security test is not a pass, so that fails the build here.
     - name: Run C core tests
       run: |
-        make test WITH_GIT=1 | tee test.out
-        if grep -q "SKIP" test.out; then echo "a sandbox test was skipped"; exit 1; fi
+        set +e
+        make test WITH_GIT=1 2>&1 | tee test.out
+        rc=${PIPESTATUS[0]}
+        grep -nE "SKIP|FAIL|Assertion|not ok" test.out || true
+        if [ "$rc" -ne 0 ]; then echo "::error::make test exited $rc"; exit "$rc"; fi
+        if grep -q "SKIP" test.out; then echo "::error::a sandbox test was skipped"; exit 1; fi
 
     - name: Run sanitizer tests (buffer fuzz, IPC, LSP JSON, palette)
       run: make fuzz
