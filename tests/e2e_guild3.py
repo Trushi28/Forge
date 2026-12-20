@@ -156,7 +156,9 @@ def main():
     tm("kill-server")
     for u in USERS:
         tm("new-session", "-d", "-s", u, "-x", "110", "-y", "16", "-c", f"{ROOT}/work",
-           f"env HOME={home(u)} {FORGE}" + (" doc.txt" if u == "ann" else ""))
+           f"env HOME={home(u)} {FORGE}" + (" doc.txt" if u == "ann" else "")
+           + f" 2>{ROOT}/{u}.forge.err")
+        tm("set-option", "-t", u, "remain-on-exit", "on")   # keep a dead pane readable
     time.sleep(5)   # let presence settle
 
     cmd("ann", ":collab bob")
@@ -208,8 +210,25 @@ def main():
     check("Q" not in screen("ann"), "after the host ends it, cy's typing no longer reaches ann")
 
 
+def diagnostics():
+    """Everything needed to see why an editor or daemon misbehaved (CI has no tty)."""
+    print("=== diagnostics ===")
+    for u in USERS:
+        st = tm("display-message", "-p", "-t", u,
+                "pane_dead=#{pane_dead} status=#{pane_dead_status} signal=#{pane_dead_signal}").strip()
+        print(f"--- {u}: {st or 'tmux session gone'}")
+        print(screen(u))
+        for name in (f"{u}.forge.err", f"{u}.net.log"):
+            try:
+                print(f"--- {name}:\n" + open(f"{ROOT}/{name}", errors="replace").read()[-1500:])
+            except OSError:
+                pass
+
+
 try:
     main()
+    if failures:
+        diagnostics()
 finally:
     tm("kill-server")
     time.sleep(0.5)
