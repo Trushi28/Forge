@@ -117,19 +117,33 @@ static HANDLE inheritable(HANDLE h) {
     return copy;
 }
 
-/* "NAME=VALUE\0...\0\0": only what a program needs to start, and the temp
-   folder under every name programs look for it. */
-static void build_env(wchar_t *out, size_t cap, const wchar_t *tmp) {
-    wchar_t root[MAX_PATH] = L"C:\\Windows";
+/* "NAME=VALUE\0...\0\0": only what a program needs to start, and the
+   container's own folders under the names programs look for. Windows
+   rewrites LOCALAPPDATA, TEMP and TMP for an AppContainer process, and
+   refuses to start one (ERROR_ENVVAR_NOT_FOUND) when they are missing. */
+static void build_env(wchar_t *out, size_t cap, const wchar_t *folder, const wchar_t *tmp) {
+    wchar_t root[MAX_PATH] = L"C:\\Windows", drive[16] = L"C:", data[MAX_PATH] = L"C:\\ProgramData";
     DWORD n = GetEnvironmentVariableW(L"SystemRoot", root, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) wcscpy(root, L"C:\\Windows");
+    n = GetEnvironmentVariableW(L"SystemDrive", drive, 16);
+    if (n == 0 || n >= 16) wcscpy(drive, L"C:");
+    n = GetEnvironmentVariableW(L"ProgramData", data, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) wcscpy(data, L"C:\\ProgramData");
     size_t len = 0;
-    const wchar_t *names[] = {L"HOME", L"TEMP", L"TMP", L"TMPDIR", L"USERPROFILE"};
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        len += (size_t)swprintf(out + len, cap - len, L"%ls=%ls", names[i], tmp) + 1;
-    len += (size_t)swprintf(out + len, cap - len, L"PATH=%ls\\System32;%ls", root, root) + 1;
-    len += (size_t)swprintf(out + len, cap - len, L"SystemRoot=%ls", root) + 1;
-    len += (size_t)swprintf(out + len, cap - len, L"windir=%ls", root) + 1;
+#define ENV_ADD(...) len += (size_t)swprintf(out + len, cap - len, __VA_ARGS__) + 1
+    ENV_ADD(L"APPDATA=%ls", folder);
+    ENV_ADD(L"HOME=%ls", tmp);
+    ENV_ADD(L"LOCALAPPDATA=%ls", folder);
+    ENV_ADD(L"PATH=%ls\\System32;%ls", root, root);
+    ENV_ADD(L"ProgramData=%ls", data);
+    ENV_ADD(L"SystemDrive=%ls", drive);
+    ENV_ADD(L"SystemRoot=%ls", root);
+    ENV_ADD(L"TEMP=%ls", tmp);
+    ENV_ADD(L"TMP=%ls", tmp);
+    ENV_ADD(L"TMPDIR=%ls", tmp);
+    ENV_ADD(L"USERPROFILE=%ls", tmp);
+    ENV_ADD(L"windir=%ls", root);
+#undef ENV_ADD
     out[len] = L'\0';
 }
 
@@ -186,6 +200,7 @@ static bool start_contained(PSID sid, const wchar_t *exe, wchar_t *cmdline, cons
     HeapFree(GetProcessHeap(), 0, attrs);
     if (!ok) {
         set_err(err, err_cap, "cannot start a program in the AppContainer", create_error);
+        SetLastError(create_error);           /* for the caller, after the calls above */
         return false;
     }
     HANDLE job = make_job(err, err_cap);
@@ -237,14 +252,36 @@ bool win_sandbox_probe(char *err, size_t cap) {
         wchar_t tmp[MAX_PATH + 16], env[ENV_CAP];
         swprintf(tmp, MAX_PATH + 16, L"%ls\\Temp", folder);
         CreateDirectoryW(tmp, NULL);
-        build_env(env, ENV_CAP, tmp);
+        build_env(env, ENV_CAP, folder, tmp);
         SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
         HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  &sa, OPEN_EXISTING, 0, NULL);
         PROCESS_INFORMATION pi;
         HANDLE job = NULL;
-        if (nul != INVALID_HANDLE_VALUE &&
-            start_contained(sid, exe, cmdline, tmp, env, nul, nul, nul, &pi, &job, err, cap)) {
+        bool started = nul != INVALID_HANDLE_VALUE &&
+                       start_contained(sid, exe, cmdline, tmp, env, nul, nul, nul, &pi, &job, err, cap);
+        if (!started && GetLastError() == ERROR_ENVVAR_NOT_FOUND && nul != INVALID_HANDLE_VALUE) {
+            /* Only to name the cause: with our whole environment does it
+               start? Workers never get that environment either way. */
+            PROCESS_INFORMATION full;
+            HANDLE full_job = NULL;
+            char ignored[64];
+            wchar_t again[2 * MAX_PATH + 128];
+            wcscpy(again, cmdline);
+            bool with_ours = start_contained(sid, exe, again, tmp, NULL, nul, nul, nul, &full, &full_job,
+                                             ignored, sizeof ignored);
+            if (with_ours) {
+                TerminateJobObject(full_job, 1);
+                WaitForSingleObject(full.hProcess, 5000);
+                CloseHandle(full.hThread);
+                CloseHandle(full.hProcess);
+                CloseHandle(full_job);
+            }
+            set_err(err, cap, with_ours ? "the worker environment lacks a variable Windows needs"
+                                        : "cannot start a program in the AppContainer",
+                    ERROR_ENVVAR_NOT_FOUND);
+        }
+        if (started) {
             DWORD code = 0;
             if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) {
                 TerminateJobObject(job, 1);
@@ -293,7 +330,7 @@ pid_t win_sandbox_spawn(const char *worker, int in_fd, int out_fd) {
         set_err(err, sizeof err, "cannot copy the worker into its AppContainer", GetLastError());
     } else {
         swprintf(cmdline, MAX_PATH + 40, L"\"%ls\"", exe);
-        build_env(env, ENV_CAP, tmp);
+        build_env(env, ENV_CAP, folder, tmp);
         SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
         HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                                  OPEN_EXISTING, 0, NULL);
