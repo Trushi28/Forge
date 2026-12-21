@@ -23,11 +23,11 @@ ifneq ($(findstring mingw,$(TARGET_MACHINE)),)
   BUILDDIR = build-windows
   CFLAGS += -Icore/win/include -include core/win/posix.h -D_WIN32_WINNT=0x0A00 \
             -Wno-unknown-pragmas
-  WIN_SRCS = $(SRCDIR)/win_posix.c $(SRCDIR)/win_console.c
+  WIN_SRCS = $(SRCDIR)/win_posix.c $(SRCDIR)/win_console.c $(SRCDIR)/win_sandbox.c
   WIN_TEST_SRCS = $(TESTDIR)/win_net.c
   # -static: one self-contained forge.exe. --stack: 8 MiB like Linux (the
   # default 1 MiB is too small for some of the editor's larger locals).
-  WIN_LIBS = -lws2_32 -ladvapi32 -luser32 -static -Wl,--stack,8388608
+  WIN_LIBS = -lws2_32 -ladvapi32 -luser32 -luserenv -lole32 -static -Wl,--stack,8388608
   DL_LIBS =
   EXPORT_LDFLAGS =
   ifneq ($(shell uname -s),$(filter MINGW% MSYS%,$(shell uname -s)))

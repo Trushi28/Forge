@@ -1464,7 +1464,7 @@ static FILE *popen2(const char *exe, FILE **to_child, pid_t *pid) {
 
 static void test_example_worker_doc_stats(void) {
 #ifdef _WIN32
-    puts("SKIP — worker plugins do not run on Windows (no Bubblewrap)");
+    puts("SKIP — this test talks to the worker through fork(); the other worker tests cover Windows");
     tests_skipped++;
     return;
 #endif
@@ -1801,7 +1801,14 @@ static void test_sandbox_blocks_escapes(void) {
         tests_skipped++;
         return;
     }
+#ifdef _WIN32
+    /* In the user's own temp folder, which an AppContainer cannot open. */
+    const char *base = getenv("TEMP");
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/forge-escape-XXXXXX", base ? base : ".");
+#else
     char dir[] = "/tmp/forge-escape-XXXXXX";
+#endif
     ASSERT_NOT_NULL(mkdtemp(dir));
     char rdir[PATH_MAX];
     ASSERT_NOT_NULL(realpath(dir, rdir));

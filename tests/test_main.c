@@ -1115,9 +1115,11 @@ static void test_plugin_worker_restart_after_crash(void) {
     /* Closes its output first and exits a moment later: Forge sees the end of
        the pipe before the exit status, and must still not call it a crash. */
     build_test_worker(dir, "lingering",
-                      "#define _POSIX_C_SOURCE 200809L\n#include <time.h>\n#include <unistd.h>\n"
+                      "#ifdef _WIN32\n#include <io.h>\n#include <windows.h>\n"
+                      "int main(void) { _close(1); Sleep(20); return 0; }\n"
+                      "#else\n#define _POSIX_C_SOURCE 200809L\n#include <time.h>\n#include <unistd.h>\n"
                       "int main(void) { struct timespec t = {0, 20000000}; close(1);\n"
-                      "  nanosleep(&t, NULL); return 0; }\n");
+                      "  nanosleep(&t, NULL); return 0; }\n#endif\n");
 
     PluginHost host;
     RenderState render = {0};

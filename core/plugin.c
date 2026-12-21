@@ -192,6 +192,10 @@ static void worker_close(PluginWorker *worker, bool terminate) {
     if (worker->input_fd >= 0) close(worker->input_fd);
     if (worker->output_fd >= 0) close(worker->output_fd);
     worker->input_fd = worker->output_fd = -1;
+#ifdef _WIN32
+    if (worker->input_peek_fd >= 0) close(worker->input_peek_fd);
+    worker->input_peek_fd = -1;
+#endif
     worker->exit_status = -1;
     if (terminate && worker->pid > 0) {
         int status;
@@ -376,6 +380,13 @@ static bool valid_utf8(const char *text, size_t len) {
 
 /* Write one JSON line to a worker; see worker_send_event about failures. */
 static bool worker_write_line(PluginWorker *worker, const char *line, size_t len) {
+#ifdef _WIN32
+    /* Windows pipes have no non-blocking writes: a full one would make
+       write() wait for the worker. Drop the line instead, as EAGAIN does on
+       POSIX, while less than half the 64 KiB pipe is free. */
+    long queued = win_pipe_queued(worker->input_peek_fd);
+    if (queued < 0 || (size_t)queued + len > 32768) return false;
+#endif
     ssize_t written = write(worker->input_fd, line, len);
     if (written == (ssize_t)len) return true;
     if (written >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
@@ -576,7 +587,14 @@ static void worker_read_available(PluginWorker *worker) {
     size_t budget = 8192;
     for (;;) {
         size_t request = budget < sizeof(incoming) ? budget : sizeof(incoming);
+#ifdef _WIN32
+        /* O_NONBLOCK means nothing to a Windows pipe: ask first. */
+        int ready = win_fd_readable(worker->output_fd);
+        if (ready == 0) break;
+        ssize_t got = ready < 0 ? 0 : read(worker->output_fd, incoming, request);
+#else
         ssize_t got = read(worker->output_fd, incoming, request);
+#endif
         if (got < 0 && errno == EINTR) continue;
         if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (got <= 0) {
@@ -587,6 +605,9 @@ static void worker_read_available(PluginWorker *worker) {
         for (ssize_t i = 0; i < got; i++) {
             char c = incoming[i];
             if (c == '\n') {
+                /* A Windows program's stdout ends lines with \r\n. */
+                if (worker->read_len && worker->read_buffer[worker->read_len - 1] == '\r')
+                    worker->read_len--;
                 worker->read_buffer[worker->read_len] = '\0';
                 if (worker->read_len && !worker_handle_line(worker, worker->read_buffer)) {
                     fprintf(stderr, "forge: invalid worker response from %s\n", worker->name);
@@ -817,8 +838,16 @@ static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
         close(to_child[0]); close(to_child[1]); return false;
     }
     pid_t pid = sandbox_spawn(resolved_path, to_child[0], from_child[1]);
-    close(to_child[0]); close(from_child[1]);
+#ifdef _WIN32
+    int input_peek_fd = to_child[0];     /* kept: see worker_write_line() */
+#else
+    close(to_child[0]);
+#endif
+    close(from_child[1]);
     if (pid < 0) {
+#ifdef _WIN32
+        close(input_peek_fd);
+#endif
         close(to_child[1]); close(from_child[0]); return false;
     }
 
@@ -827,6 +856,9 @@ static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
     if (in_flags < 0 || out_flags < 0 ||
         fcntl(to_child[1], F_SETFL, in_flags | O_NONBLOCK) < 0 ||
         fcntl(from_child[0], F_SETFL, out_flags | O_NONBLOCK) < 0) {
+#ifdef _WIN32
+        close(input_peek_fd);
+#endif
         close(to_child[1]); close(from_child[0]);
         kill(pid, SIGKILL);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
@@ -847,6 +879,9 @@ static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
     worker->pid = pid;
     worker->input_fd = to_child[1];
     worker->output_fd = from_child[0];
+#ifdef _WIN32
+    worker->input_peek_fd = input_peek_fd;
+#endif
     worker->running = true;
     fprintf(stderr, "forge: started plugin worker: %s\n", worker->name);
     return true;

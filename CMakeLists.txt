@@ -45,7 +45,7 @@ set(FORGE_CORE_SOURCES
   core/lang.c core/textops.c core/findbar.c core/loclist.c core/macro.c
   core/wrap.c core/layout.c core/explorer.c core/lspedit.c core/setup.c
   core/registry.c
-  core/win_posix.c core/win_console.c)
+  core/win_posix.c core/win_console.c core/win_sandbox.c)
 # These need main.c's editor state, so the tests leave them out (EDITOR_ONLY
 # in the Makefile).
 set(FORGE_EDITOR_SOURCES core/main.c core/collab.c core/guildui.c core/lspui.c)
@@ -77,7 +77,7 @@ else()
     -Wno-unknown-pragmas -include ${CMAKE_CURRENT_SOURCE_DIR}/core/win/posix.h)
   target_link_options(forge_settings INTERFACE -static -Wl,--stack,8388608)
 endif()
-target_link_libraries(forge_settings INTERFACE ws2_32 advapi32 user32 userenv)
+target_link_libraries(forge_settings INTERFACE ws2_32 advapi32 user32 userenv ole32)
 
 add_library(forge_core OBJECT ${FORGE_CORE_SOURCES})
 target_link_libraries(forge_core PRIVATE forge_settings)

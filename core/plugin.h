@@ -85,6 +85,9 @@ typedef struct {
     pid_t  pid;
     int    input_fd;
     int    output_fd;
+#ifdef _WIN32
+    int    input_peek_fd;      /* our copy of the worker's stdin read end: how full it is */
+#endif
     char   read_buffer[PLUGIN_WORKER_MAX_LINE];
     size_t read_len;
     bool   running;

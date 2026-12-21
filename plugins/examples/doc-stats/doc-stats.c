@@ -73,8 +73,9 @@ int main(void) {
     char file_stats[64] = "", sel_stats[96] = "nothing selected";
     long next_id = 1, stats_id = 0, sel_id = 0;
 
-    /* Unbuffered output is simplest: every action is one complete line. */
-    setvbuf(stdout, NULL, _IOLBF, 0);
+    /* Unbuffered output is simplest: every action reaches Forge at once.
+       (_IOLBF with size 0 would stop the program on Windows' C runtime.) */
+    setvbuf(stdout, NULL, _IONBF, 0);
 
     while (fgets(line, sizeof line, stdin)) {
         char event[32] = "";

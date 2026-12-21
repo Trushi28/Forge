@@ -18,7 +18,7 @@ This guide is for people and for AI models writing extensions for Forge. Everyth
 | Bind a key to an existing command | `[keys]`, leader keys | in the editor | no |
 | Run a program when a file is saved, opened, closed, or on commit | `[hooks]` | `sh -c`, as you | no (you write it) |
 | Small text helpers, palette commands, a status segment or a simple panel | ForgeScript (`.fs`) | in-editor VM, no file or network access | no, but `run` needs `[scripts] allow_shell` |
-| Anything that needs real logic: parsing, counting, state | Worker plugin, any language | separate process in a sandbox (Bubblewrap on Linux, Seatbelt on macOS) | yes: `[plugins] allow_workers` |
+| Anything that needs real logic: parsing, counting, state | Worker plugin, any language | separate process in a sandbox (Bubblewrap on Linux, Seatbelt on macOS, AppContainer on Windows) | yes: `[plugins] allow_workers` |
 | Calling editor internals directly | Native `.so` (C) | **inside the editor, full privileges** | yes: `[plugins] allow_legacy_native` |
 
 Use the first one that can do the job. ForgeScript is the easiest and safest. Workers can do anything a program can, but they can only touch the editor through the actions listed below, and they cannot read your files. Native plugins can crash the editor and do anything you can, so they are meant only for code you wrote or trust completely.
@@ -147,9 +147,10 @@ A worker is any executable that reads events on stdin and writes actions on stdo
 
 ### 4.1 The sandbox and the limits
 
-- It runs in a sandbox with no network: Bubblewrap on Linux, Seatbelt (`sandbox-exec`) on macOS. It can read its own executable and system runtime files (on Linux also `/etc`). Its only writable path is a private, empty temp folder: `/tmp` on Linux, `$TMPDIR` on macOS (`HOME` points there too). **It cannot read your home or the project**, even though events carry file paths. The only way to see text is a `request` (needs `[plugins] allow_read = true`).
+- It runs in a sandbox with no network: Bubblewrap on Linux, Seatbelt (`sandbox-exec`) on macOS, an AppContainer in a job object on Windows. It can read its own executable and system runtime files (on Linux also `/etc`). Its only writable path is a private, empty temp folder: `/tmp` on Linux, `$TMPDIR` on macOS, `%TEMP%` on Windows (`HOME` points there too). **It cannot read your home or the project**, even though events carry file paths. The only way to see text is a `request` (needs `[plugins] allow_read = true`).
 - On macOS a worker cannot start other processes, and a script worker's interpreter must be in `/usr/bin` or `/bin` (Apple's `/usr/bin/python3` forwards to the Xcode tools, which the sandbox does not open). Compiled workers work the same everywhere.
-- Limits: 30 s of CPU time in total, 512 MiB of memory (not enforced by macOS), 32 open files, no core dumps.
+- On Windows a worker must be a compiled `.exe` that needs no DLL of its own (`cl` links its C runtime in), because only the `.exe` is copied into the sandbox. It cannot start other processes, and its stderr goes nowhere. Its stdout may end lines with `\r\n`; Forge accepts that.
+- Limits: 30 s of CPU time in total, 512 MiB of memory (not enforced by macOS), 32 open files (not on Windows), no core dumps.
 - If a line from the worker is over 4 KiB, or isn't valid, the editor stops the worker.
 - Forge never waits for a worker. If the worker's stdin pipe is full, events are dropped.
 - Don't write to stderr: it lands on the editor's terminal. If you need a log, write it under `/tmp`.
@@ -340,7 +341,7 @@ When you write an extension for a user:
 - **Don't bind keys that are already used** unless the user wants to override them. Script keys win over built-in keys, and `[keys]` wins over both.
 - **Workers:**
   - print exactly one JSON object per line on stdout, with `"protocol":3`;
-  - flush after each line (`setvbuf(stdout, NULL, _IOLBF, 0)` in C, `flush=True` in Python);
+  - flush after each line (`fflush(stdout)` or `setvbuf(stdout, NULL, _IONBF, 0)` in C, `flush=True` in Python; not `_IOLBF` with size 0, which stops the program on Windows);
   - never print anything else on stdout, and never write to stderr;
   - escape strings in JSON;
   - keep each line under 4 KiB;

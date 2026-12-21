@@ -452,6 +452,18 @@ static pid_t spawn_cmdline(char *cmdline, const char *cwd, const char *const env
     return (pid_t)pi.dwProcessId;
 }
 
+pid_t win_child_adopt(void *process, unsigned long pid, void *job) {
+    for (int i = 0; i < MAX_CHILDREN; i++) {
+        if (g_children[i].pid) continue;
+        g_children[i].pid = (pid_t)pid;
+        g_children[i].process = (HANDLE)process;
+        g_children[i].job = (HANDLE)job;
+        return (pid_t)pid;
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
 pid_t win_spawn_shell(const char *command, const char *cwd, const char *const env[],
                       int in_fd, int out_fd, int err_fd, unsigned flags) {
     /* cmd.exe reads its command line itself, not with the C runtime's
@@ -552,6 +564,13 @@ bool win_find_program(const char *name, char *out, size_t cap) {
 }
 
 /* ── poll() ─────────────────────────────────────────────────── */
+
+long win_pipe_queued(int read_fd) {
+    HANDLE h = (HANDLE)_get_osfhandle(read_fd);
+    DWORD avail = 0;
+    if (h == INVALID_HANDLE_VALUE || !PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return -1;
+    return (long)avail;
+}
 
 int win_fd_readable(int fd) {
     HANDLE h = (HANDLE)_get_osfhandle(fd);

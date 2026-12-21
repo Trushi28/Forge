@@ -25,8 +25,21 @@ pid_t win_spawn_shell(const char *command, const char *cwd, const char *const en
    Windows folders when they are not set. Call first in main(). */
 void win_env_defaults(void);
 
+/* Put a process started elsewhere (the worker sandbox) under waitpid() and
+   kill(): process and job are HANDLEs, and the table closes them. */
+pid_t win_child_adopt(void *process, unsigned long pid, void *job);
+
+/* The worker sandbox (win_sandbox.c): an AppContainer in a job object. */
+bool win_sandbox_probe(char *err, size_t cap);
+pid_t win_sandbox_spawn(const char *worker, int in_fd, int out_fd);
+void win_sandbox_release(pid_t pid);
+
 /* The full path of a program on PATH ("cl" finds cl.exe); false if none. */
 bool win_find_program(const char *name, char *out, size_t cap);
+
+/* Bytes written to a pipe and not read yet, asked through its read end
+   (read_fd); -1 if the pipe cannot say. */
+long win_pipe_queued(int read_fd);
 
 /* 1 if a read() on fd would not block, 0 if not, -1 at end of file. */
 int win_fd_readable(int fd);

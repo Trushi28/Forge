@@ -13,7 +13,39 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* ── Shared by every backend ─────────────────────────────────── */
+#if defined(_WIN32)
+/* ── Windows: an AppContainer in a job object (core/win_sandbox.c) ── */
+#include "win_proc.h"
+
+static int g_available = -1;     /* -1: not probed yet */
+static char g_win_error[200];
+
+bool sandbox_available(void) {
+    if (g_available < 0) g_available = win_sandbox_probe(g_win_error, sizeof g_win_error);
+    return g_available != 0;
+}
+
+const char *sandbox_name(void) { return "AppContainer"; }
+
+const char *sandbox_summary(void) {
+    return "AppContainer sandbox - no network, no access to your files, only a private temp folder";
+}
+
+const char *sandbox_unavailable_reason(void) {
+    static char msg[320];
+    snprintf(msg, sizeof msg, "Worker plugins not started: the AppContainer sandbox could not start%s%s%s",
+             g_win_error[0] ? " (" : "", g_win_error, g_win_error[0] ? ")" : "");
+    return msg;
+}
+
+pid_t sandbox_spawn(const char *path, int stdin_fd, int stdout_fd) {
+    return win_sandbox_spawn(path, stdin_fd, stdout_fd);
+}
+
+void sandbox_release(pid_t pid) { win_sandbox_release(pid); }
+
+#else
+/* ── Shared by the POSIX backends ────────────────────────────── */
 
 /* In the child, before exec: the limits, the two pipes as stdin/stdout, and
    nothing else open but stderr. Only async-signal-safe calls (the child of a
@@ -395,3 +427,4 @@ pid_t sandbox_spawn(const char *path, int stdin_fd, int stdout_fd) {
 }
 void sandbox_release(pid_t pid) { (void)pid; }
 #endif
+#endif /* !_WIN32 */

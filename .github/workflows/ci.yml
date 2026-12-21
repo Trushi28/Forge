@@ -254,8 +254,9 @@ jobs:
         cmake -S . -B build-msvc -G $gen -DCMAKE_BUILD_TYPE=Release
         cmake --build build-msvc
 
-    # The tests write under \tmp, as on Linux. The worker sandbox tests SKIP
-    # until Windows has one; the plugin build test must run (with cl).
+    # The tests write under \tmp, as on Linux. The worker sandbox
+    # (AppContainer) and the plugin build (cl) must really run here: a skip
+    # of either fails the job.
     - name: Run C core tests
       run: |
         New-Item -ItemType Directory -Force -Path \tmp | Out-Null
@@ -265,6 +266,9 @@ jobs:
         if ($rc -ne 0) { Write-Output "::error::test_forge exited $rc"; exit $rc }
         if (Select-String -Path test.out -Pattern "test_win_plugin_build.*SKIP" -Quiet) {
           Write-Output "::error::the plugin build test was skipped (cl not found)"; exit 1
+        }
+        if (Select-String -Path test.out -Pattern "no worker sandbox|sandbox could not start" -Quiet) {
+          Write-Output "::error::a worker sandbox test was skipped"; exit 1
         }
 
     - name: Smoke test
@@ -286,12 +290,39 @@ jobs:
         cargo build --release
         cargo test --release
 
+    # Ready to try on a machine with no compiler: the example workers are
+    # built here with cl, each in a plugin folder for `forge plugin install`.
     - name: Package
       run: |
         $dir = "forge-windows-x64"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        Copy-Item build-msvc\forge.exe, net\target\release\forge-net.exe, README.md, SECURITY.md, CHANGELOG.md, docs\WINDOWS.md -Destination $dir
-        Get-ChildItem $dir
+        Copy-Item build-msvc\forge.exe, net\target\release\forge-net.exe, README.md, SECURITY.md, CHANGELOG.md, docs\WINDOWS.md, docs\EXTENDING.md -Destination $dir
+        $workers = @(
+          @{ src = "plugins/hello_worker.c"; toml = "plugins/manifests/hello_worker.toml" },
+          @{ src = "plugins/statusbar.c"; toml = "plugins/manifests/statusbar.toml" },
+          @{ src = "plugins/autopairs.c"; toml = "plugins/manifests/autopairs.toml" },
+          @{ src = "plugins/examples/doc-stats/doc-stats.c"; toml = "plugins/examples/doc-stats/forge-plugin.toml" })
+        foreach ($w in $workers) {
+          $toml = Get-Content $w.toml -Raw
+          $name = [regex]::Match($toml, '(?m)^name = "(.*)"').Groups[1].Value
+          $entry = [regex]::Match($toml, '(?m)^entry = "(.*)"').Groups[1].Value
+          $d = "$dir/plugins/$name"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          Copy-Item $w.toml "$d/forge-plugin.toml"
+          .\build-msvc\forge.exe plugin build $w.src "$d/$entry"
+          if ($LASTEXITCODE -ne 0) { throw "building the $name worker failed" }
+        }
+        Get-ChildItem -Recurse $dir | ForEach-Object { $_.FullName.Substring($PWD.Path.Length + 1) }
+
+    # The packaged forge.exe installs and lists a packaged plugin, with a
+    # config folder of its own.
+    - name: Check the package
+      run: |
+        $env:XDG_CONFIG_HOME = "$env:RUNNER_TEMP\forge-package-check"
+        .\forge-windows-x64\forge.exe plugin install forge-windows-x64\plugins\doc-stats
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+        .\forge-windows-x64\forge.exe plugin info doc-stats
+        if ($LASTEXITCODE -ne 0) { exit 1 }
 
     - uses: actions/upload-artifact@v4
       with:
