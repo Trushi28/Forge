@@ -988,6 +988,24 @@ static void test_setup_profile(void) {
     CHECK(setup_write_profile(path, &bad) != 0, "an invalid profile is not written");
     setup_read_profile(path, &back);
     CHECK(!strcmp(back.handle, "ann"), "the old file is left alone");
+
+    /* Keys setup does not manage survive a rewrite. */
+    FILE *pf = fopen(path, "a");
+    CHECK(pf != NULL, "append to profile");
+    fputs("announce_lan = false   # stay quiet\n", pf);
+    fclose(pf);
+    SetupProfile again = {.port = 1};
+    setup_read_profile(path, &again);
+    snprintf(again.handle, sizeof(again.handle), "bea");
+    ASSERT_EQ_INT(setup_write_profile(path, &again), 0);
+    char text[1024] = "";
+    pf = fopen(path, "r");
+    size_t got = pf ? fread(text, 1, sizeof(text) - 1, pf) : 0;
+    if (pf) fclose(pf);
+    text[got] = '\0';
+    CHECK(strstr(text, "handle = \"bea\"") != NULL, "the new handle is written");
+    CHECK(strstr(text, "announce_lan = false   # stay quiet\n") != NULL, "announce_lan is kept");
+    CHECK(strstr(text, "handle = \"ann\"") == NULL, "managed keys are not duplicated");
     unlink(path);
     char sub[256];
     snprintf(sub, sizeof(sub), "%s/nested/forge", dir);
@@ -1007,7 +1025,7 @@ static void capture_worker_insert(const char *text, size_t len) {
 
 static void test_plugin_worker_event_and_notify(void) {
     if (!plugin_worker_sandbox_available()) {
-        puts("SKIP — Bubblewrap namespaces are unavailable in this environment");
+        puts("SKIP — no worker sandbox in this environment");
         tests_skipped++;
         return;
     }
@@ -1083,7 +1101,7 @@ static void build_test_worker(const char *dir, const char *name, const char *cod
 
 static void test_plugin_worker_restart_after_crash(void) {
     if (!plugin_worker_sandbox_available()) {
-        puts("SKIP — Bubblewrap namespaces are unavailable in this environment");
+        puts("SKIP — no worker sandbox in this environment");
         tests_skipped++;
         return;
     }
@@ -1094,6 +1112,12 @@ static void test_plugin_worker_restart_after_crash(void) {
     ASSERT_EQ_INT(setenv("XDG_CONFIG_HOME", dir, 1), 0);
     build_test_worker(dir, "crashy", "int main(void) { return 3; }\n");
     build_test_worker(dir, "polite", "int main(void) { return 0; }\n");
+    /* Closes its output first and exits a moment later: Forge sees the end of
+       the pipe before the exit status, and must still not call it a crash. */
+    build_test_worker(dir, "lingering",
+                      "#define _POSIX_C_SOURCE 200809L\n#include <time.h>\n#include <unistd.h>\n"
+                      "int main(void) { struct timespec t = {0, 20000000}; close(1);\n"
+                      "  nanosleep(&t, NULL); return 0; }\n");
 
     PluginHost host;
     RenderState render = {0};
@@ -1104,13 +1128,15 @@ static void test_plugin_worker_restart_after_crash(void) {
     plugin_set_restart_delay_ms(20);
     char plugin_dir[512];
     snprintf(plugin_dir, sizeof(plugin_dir), "%s/forge/plugins", dir);
-    ASSERT_EQ_INT(plugin_workers_load_dir(&host, plugin_dir), 2);
+    ASSERT_EQ_INT(plugin_workers_load_dir(&host, plugin_dir), 3);
 
-    PluginWorker *crashy = NULL, *polite = NULL;
+    PluginWorker *crashy = NULL, *polite = NULL, *lingering = NULL;
     for (int i = 0; i < host.worker_count; i++) {
         if (strstr(host.workers[i].name, "crashy")) crashy = &host.workers[i];
         if (strstr(host.workers[i].name, "polite")) polite = &host.workers[i];
+        if (strstr(host.workers[i].name, "lingering")) lingering = &host.workers[i];
     }
+    ASSERT_NOT_NULL(lingering);
     ASSERT_NOT_NULL(crashy);
     ASSERT_NOT_NULL(polite);
     for (int i = 0; i < 1500 && !crashy->disabled; i++) {
@@ -1122,13 +1148,16 @@ static void test_plugin_worker_restart_after_crash(void) {
     CHECK(strstr(render.status_msg, "keeps crashing") != NULL, "the user is told");
     CHECK(!polite->running && !polite->crashed && !polite->disabled,
           "a worker that exits with status 0 is not restarted");
+    CHECK(!lingering->running && !lingering->crashed && !lingering->disabled &&
+              lingering->restarts_ms[0] == 0,
+          "a clean exit just after closing its output is not a crash");
 
     plugin_set_restart_delay_ms(0);
     plugin_host_free(&host);
     plugin_set_editor_context(NULL);
     char path[768];
-    const char *names[] = {"crashy", "polite"};
-    for (int i = 0; i < 2; i++) {
+    const char *names[] = {"crashy", "polite", "lingering"};
+    for (int i = 0; i < 3; i++) {
         snprintf(path, sizeof(path), "%s/%s.forge-plugin", plugin_dir, names[i]);
         unlink(path);
     }
@@ -1615,6 +1644,11 @@ int main(void) {
     RUN_TEST(test_hook_env_and_cwd);
     RUN_TEST(test_setup_profile);
     RUN_TEST(test_plugin_worker_restart_after_crash);
+    RUN_TEST(test_sandbox_blocks_escapes);
+#ifdef _WIN32
+    RUN_TEST(test_win_posix_shims);
+    RUN_TEST(test_win_plugin_build);
+#endif
     RUN_TEST(test_registry_parsing);
     RUN_TEST(test_example_scripts);
     RUN_TEST(test_example_worker_doc_stats);

@@ -1,4 +1,5 @@
 #include "findbar.h"
+#include "compat.h"
 #include "input.h"
 #include "prompt.h"
 #include "utf8.h"
@@ -179,7 +180,7 @@ static void o_put(Out *o, const char *s, int n) {
     o->len += n;
 }
 
-__attribute__((format(printf, 2, 3)))
+FORGE_PRINTF(2, 3)
 static void o_fmt(Out *o, const char *fmt, ...) {
     char tmp[512];
     va_list ap;

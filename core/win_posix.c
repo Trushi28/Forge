@@ -13,7 +13,17 @@
 /* Files open in binary mode, as on POSIX: text mode would turn \r\n into
    \n behind the code's back (sizes from ftell() stop matching what fread()
    returns) and write \r\n into files the user saved with \n. */
+#ifdef _MSC_VER
+/* MSVC has no constructor attribute: an entry in the C runtime's table of
+   start-up functions does the same. /include keeps the linker from
+   dropping it. */
+static void binary_files(void) { _set_fmode(_O_BINARY); }
+#pragma section(".CRT$XCU", read)
+__declspec(allocate(".CRT$XCU")) void (*forge_win_binary_files)(void) = binary_files;
+#pragma comment(linker, "/include:forge_win_binary_files")
+#else
 __attribute__((constructor)) static void binary_files(void) { _fmode = _O_BINARY; }
+#endif
 
 /* ── Paths ──────────────────────────────────────────────────── */
 
@@ -54,6 +64,138 @@ int mkstemps(char *tmpl, int suffix_len) {
         if (fd >= 0 || errno != EEXIST) return fd;
     }
     return -1;
+}
+
+int forge_win_mkstemp(char *tmpl) { return mkstemps(tmpl, 0); }
+
+char *forge_win_mkdtemp(char *tmpl) {
+    size_t len = strlen(tmpl);
+    if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) { errno = EINVAL; return NULL; }
+    char *x = tmpl + len - 6;
+    static const char chars[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    for (int attempt = 0; attempt < 100; attempt++) {
+        unsigned long long r = GetTickCount64() ^ ((unsigned long long)GetCurrentProcessId() << 20) ^
+                               ((unsigned long long)attempt * 2654435761u) ^ (uintptr_t)tmpl;
+        for (int i = 0; i < 6; i++) { x[i] = chars[r % 36]; r /= 36; r ^= (unsigned)rand(); }
+        if (_mkdir(tmpl) == 0) return tmpl;
+        if (errno != EEXIST) return NULL;
+    }
+    return NULL;
+}
+
+/* POSIX dirname(), in place: "a/b/" -> "a", "/a" -> "/", "a" -> ".",
+   "C:/a" -> "C:/", "C:a" -> "C:". Both slashes separate. */
+char *forge_win_dirname(char *path) {
+    static char dot[] = ".";
+    if (!path || !path[0]) return dot;
+    char *start = path;
+    if (((path[0] | 32) >= 'a' && (path[0] | 32) <= 'z') && path[1] == ':') start = path + 2;
+#define SEP(c) ((c) == '/' || (c) == '\\')
+    char *end = path + strlen(path);
+    while (end > start + 1 && SEP(end[-1])) end--;           /* trailing slashes */
+    while (end > start && !SEP(end[-1])) end--;              /* the last name */
+    if (end == start) {                                      /* no slash left */
+        if (start == path) return dot;
+        *start = '\0';                                       /* "C:a" -> "C:" */
+        return path;
+    }
+    while (end > start + 1 && SEP(end[-1])) end--;           /* slashes before it */
+    *end = '\0';
+#undef SEP
+    return path;
+}
+
+/* ── Clocks and sleeping ────────────────────────────────────── */
+
+int forge_win_clock_gettime(int clock_id, struct timespec *ts) {
+    if (!ts) { errno = EINVAL; return -1; }
+    if (clock_id == 1) {                                     /* CLOCK_MONOTONIC */
+        static LARGE_INTEGER freq;
+        LARGE_INTEGER now;
+        if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&now);
+        ts->tv_sec = (time_t)(now.QuadPart / freq.QuadPart);
+        ts->tv_nsec = (long)((now.QuadPart % freq.QuadPart) * 1000000000LL / freq.QuadPart);
+        return 0;
+    }
+    if (clock_id == 0) {                                     /* CLOCK_REALTIME */
+        FILETIME ft;
+        GetSystemTimePreciseAsFileTime(&ft);
+        unsigned long long t = ((unsigned long long)ft.dwHighDateTime << 32 | ft.dwLowDateTime) -
+                               116444736000000000ULL;        /* 1601 -> 1970, in 100 ns */
+        ts->tv_sec = (time_t)(t / 10000000ULL);
+        ts->tv_nsec = (long)(t % 10000000ULL) * 100;
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+int forge_win_nanosleep(const struct timespec *req, struct timespec *rem) {
+    if (!req || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L || req->tv_sec < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    unsigned long long ms = (unsigned long long)req->tv_sec * 1000u +
+                            (unsigned long long)(req->tv_nsec + 999999L) / 1000000L;
+    while (ms > 0) {
+        DWORD step = ms > 0x7fffffffULL ? 0x7fffffff : (DWORD)ms;
+        Sleep(step);
+        ms -= step;
+    }
+    if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
+    return 0;
+}
+
+int forge_win_usleep(unsigned int usec) {
+    Sleep((usec + 999u) / 1000u);
+    return 0;
+}
+
+/* ── Folders ────────────────────────────────────────────────── */
+
+struct forge_win_dir {
+    HANDLE find;
+    bool first;                  /* the entry FindFirstFile returned is unread */
+    WIN32_FIND_DATAA data;
+    struct forge_win_dirent entry;
+};
+
+forge_win_DIR *forge_win_opendir(const char *path) {
+    if (!path || !path[0]) { errno = ENOENT; return NULL; }
+    char pattern[MAX_PATH + 4];
+    size_t n = strlen(path);
+    if (n + 3 > sizeof pattern) { errno = ENAMETOOLONG; return NULL; }
+    memcpy(pattern, path, n);
+    if (path[n - 1] != '/' && path[n - 1] != '\\') pattern[n++] = '/';
+    pattern[n++] = '*';
+    pattern[n] = '\0';
+    forge_win_DIR *d = calloc(1, sizeof *d);
+    if (!d) { errno = ENOMEM; return NULL; }
+    d->find = FindFirstFileA(pattern, &d->data);
+    if (d->find == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        free(d);
+        errno = e == ERROR_DIRECTORY ? ENOTDIR : e == ERROR_ACCESS_DENIED ? EACCES : ENOENT;
+        return NULL;
+    }
+    d->first = true;
+    return d;
+}
+
+struct forge_win_dirent *forge_win_readdir(forge_win_DIR *d) {
+    if (!d) { errno = EBADF; return NULL; }
+    if (!d->first && !FindNextFileA(d->find, &d->data)) return NULL;   /* the end */
+    d->first = false;
+    snprintf(d->entry.d_name, sizeof d->entry.d_name, "%s", d->data.cFileName);
+    return &d->entry;
+}
+
+int forge_win_closedir(forge_win_DIR *d) {
+    if (!d) { errno = EBADF; return -1; }
+    FindClose(d->find);
+    free(d);
+    return 0;
 }
 
 int fcntl(int fd, int cmd, ...) {
@@ -398,6 +540,15 @@ void win_env_defaults(void) {
     default_env("XDG_CACHE_HOME", "LOCALAPPDATA");
     default_env("XDG_STATE_HOME", "LOCALAPPDATA");
     default_env("HOME", "USERPROFILE");
+}
+
+bool win_find_program(const char *name, char *out, size_t cap) {
+    if (!name || !out || cap == 0) return false;
+    char buf[MAX_PATH];
+    DWORD n = SearchPathA(NULL, name, ".exe", (DWORD)sizeof buf, buf, NULL);
+    if (n == 0 || n >= sizeof buf || strlen(buf) >= cap) return false;
+    snprintf(out, cap, "%s", buf);
+    return true;
 }
 
 /* ── poll() ─────────────────────────────────────────────────── */

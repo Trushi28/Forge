@@ -24,6 +24,7 @@ ifneq ($(findstring mingw,$(TARGET_MACHINE)),)
   CFLAGS += -Icore/win/include -include core/win/posix.h -D_WIN32_WINNT=0x0A00 \
             -Wno-unknown-pragmas
   WIN_SRCS = $(SRCDIR)/win_posix.c $(SRCDIR)/win_console.c
+  WIN_TEST_SRCS = $(TESTDIR)/win_net.c
   # -static: one self-contained forge.exe. --stack: 8 MiB like Linux (the
   # default 1 MiB is too small for some of the editor's larger locals).
   WIN_LIBS = -lws2_32 -ladvapi32 -luser32 -static -Wl,--stack,8388608
@@ -44,8 +45,7 @@ endif
 # Xcode's command line tools provide cc/make; Homebrew provides pkg-config,
 # libgit2, utf8proc and tree-sitter (`brew install pkg-config libgit2
 # utf8proc tree-sitter`), and Homebrew's pkg-config already knows its prefix.
-# Worker plugins stay off: there is no Bubblewrap, and Forge does not run
-# them unsandboxed.
+# Worker plugins run under Seatbelt (/usr/bin/sandbox-exec, see core/sandbox.c).
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
   CC = cc
@@ -119,6 +119,7 @@ SRCS = $(SRCDIR)/arena.c      \
        $(SRCDIR)/undo.c       \
        $(SRCDIR)/git.c        \
        $(SRCDIR)/plugin.c     \
+       $(SRCDIR)/sandbox.c    \
        $(SRCDIR)/forgescript.c \
        $(SRCDIR)/ipc.c        \
        $(SRCDIR)/globals.c    \
@@ -217,7 +218,7 @@ uninstall:
 
 # ── Test suite ────────────────────────────────────────────────
 test: $(BUILDDIR) $(TEST_OBJS)
-	$(CC) $(CFLAGS) -o $(BUILDDIR)/test_forge$(EXE) $(TESTDIR)/test_main.c $(TEST_OBJS) $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) $(DL_LIBS) $(WIN_LIBS) $(EXPORT_LDFLAGS)
+	$(CC) $(CFLAGS) -o $(BUILDDIR)/test_forge$(EXE) $(TESTDIR)/test_main.c $(WIN_TEST_SRCS) $(TEST_OBJS) $(GIT_LDFLAGS) $(UTF8PROC_LDFLAGS) $(TREE_SITTER_LDFLAGS) $(DL_LIBS) $(WIN_LIBS) $(EXPORT_LDFLAGS)
 	@echo "════════════════════════════════════════════════"
 	@echo "  Running Forge C core tests"
 	@echo "════════════════════════════════════════════════"

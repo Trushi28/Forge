@@ -3,6 +3,7 @@
 #ifdef _WIN32
 #include "win_proc.h"
 #endif
+#include "sandbox.h"
 #include "forge_api.h"
 #include "buffer.h"
 #include "render.h"
@@ -28,104 +29,8 @@
    ══════════════════════════════════════════════════════════════ */
 
 static PluginHost *g_plugin_host = NULL;
-static int g_worker_sandbox_state = -1;
 
-/* Top-level runtime paths differ between distributions: Arch has /lib64 ->
-   usr/lib, Debian and Ubuntu have /lib64 -> usr/lib64, and some systems have
-   a real /lib. The ELF interpreter is found through /lib64, so the sandbox
-   must reproduce the host's layout rather than assume one. */
-#define SANDBOX_MAX_ARGS 64
-
-static void sandbox_add_compat_path(const char **argv, int *n, char (*store)[PATH_MAX],
-                                    int *used, const char *path) {
-    struct stat st;
-    if (lstat(path, &st) != 0 || *used >= 8 || *n > SANDBOX_MAX_ARGS - 4) return;
-    if (S_ISLNK(st.st_mode)) {
-        ssize_t len = readlink(path, store[*used], PATH_MAX - 1);
-        if (len <= 0) return;
-        store[*used][len] = '\0';
-        argv[(*n)++] = "--symlink";
-        argv[(*n)++] = store[(*used)++];
-        argv[(*n)++] = path;
-    } else if (S_ISDIR(st.st_mode)) {
-        argv[(*n)++] = "--ro-bind";
-        argv[(*n)++] = path;
-        argv[(*n)++] = path;
-    }
-}
-
-/* The argument vector is built in the parent, before fork(): the child runs
-   under resource limits (and, in sanitizer builds, cannot allocate), so it
-   must do nothing but exec. */
-typedef struct {
-    const char *argv[SANDBOX_MAX_ARGS + 32];
-    char links[8][PATH_MAX];
-} SandboxArgs;
-
-/* Describe a worker run with a private mount, PID, IPC, UTS and network
-   namespace. Only the system runtime is readable; /tmp is the sole writable
-   location. */
-static void sandbox_args_build(SandboxArgs *sa, const char *path) {
-    const char **argv = sa->argv;
-    char (*links)[PATH_MAX] = sa->links;
-    int used = 0, n = 0;
-    argv[n++] = "bwrap";
-    argv[n++] = "--unshare-all";
-    argv[n++] = "--die-with-parent";
-    argv[n++] = "--new-session";
-    argv[n++] = "--ro-bind"; argv[n++] = "/usr"; argv[n++] = "/usr";
-    sandbox_add_compat_path(argv, &n, links, &used, "/lib");
-    sandbox_add_compat_path(argv, &n, links, &used, "/lib64");
-    sandbox_add_compat_path(argv, &n, links, &used, "/bin");
-    sandbox_add_compat_path(argv, &n, links, &used, "/sbin");
-    argv[n++] = "--ro-bind"; argv[n++] = "/etc"; argv[n++] = "/etc";
-    argv[n++] = "--proc"; argv[n++] = "/proc";
-    argv[n++] = "--dev"; argv[n++] = "/dev";
-    argv[n++] = "--tmpfs"; argv[n++] = "/tmp";
-    argv[n++] = "--dir"; argv[n++] = "/plugin";
-    argv[n++] = "--ro-bind"; argv[n++] = path; argv[n++] = "/plugin/worker";
-    argv[n++] = "--chdir"; argv[n++] = "/tmp";
-    argv[n++] = "--clearenv";
-    argv[n++] = "--setenv"; argv[n++] = "HOME"; argv[n++] = "/tmp";
-    argv[n++] = "--setenv"; argv[n++] = "TMPDIR"; argv[n++] = "/tmp";
-    argv[n++] = "--setenv"; argv[n++] = "PATH"; argv[n++] = "/usr/bin:/bin";
-    argv[n++] = "--";
-    argv[n++] = "/plugin/worker";
-    argv[n] = NULL;
-}
-
-static void exec_worker_sandboxed(const SandboxArgs *sa) {
-    execvp("bwrap", (char *const *)sa->argv);
-}
-
-bool plugin_worker_sandbox_available(void) {
-    if (g_worker_sandbox_state >= 0) return g_worker_sandbox_state != 0;
-    if (access("/usr/bin/true", X_OK) != 0) {
-        g_worker_sandbox_state = 0;
-        return false;
-    }
-    static SandboxArgs probe_args;
-    sandbox_args_build(&probe_args, "/usr/bin/true");
-    pid_t pid = fork();
-    if (pid == 0) {
-        FILE *null = freopen("/dev/null", "w", stderr);
-        (void)null;
-        exec_worker_sandboxed(&probe_args);
-        _exit(127);
-    }
-    if (pid < 0) {
-        g_worker_sandbox_state = 0;
-        return false;
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno == EINTR) continue;
-        g_worker_sandbox_state = 0;
-        return false;
-    }
-    g_worker_sandbox_state = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    return g_worker_sandbox_state != 0;
-}
+bool plugin_worker_sandbox_available(void) { return sandbox_available(); }
 
 /* ══════════════════════════════════════════════════════════════
    Editor context — set by main.c so plugin API functions can
@@ -195,9 +100,16 @@ static bool build_worker_c(const char *source, const char *output) {
                      dir, (int)(base_len - 2), base);
         if (n < 0 || (size_t)n >= sizeof(target)) return false;
     }
+#ifdef _WIN32
+    /* Ends in .exe, so neither compiler adds one of its own. */
+    n = snprintf(temp, sizeof(temp), "%s/.plugin-build-XXXXXX.exe", dir);
+    if (n < 0 || (size_t)n >= sizeof(temp)) return false;
+    int tmpfd = mkstemps(temp, 4);
+#else
     n = snprintf(temp, sizeof(temp), "%s/.plugin-build-XXXXXX", dir);
     if (n < 0 || (size_t)n >= sizeof(temp)) return false;
     int tmpfd = mkstemp(temp);
+#endif
     if (tmpfd < 0) {
         perror("forge: create plugin build file");
         return false;
@@ -205,8 +117,36 @@ static bool build_worker_c(const char *source, const char *output) {
     close(tmpfd);
 
 #ifdef _WIN32
-    const char *cc_argv[] = {"gcc", "-std=c11", "-O2", "-Wall", "-Wextra", source, "-o", temp, NULL};
-    pid_t pid = win_spawn(cc_argv, NULL, NULL, -1, 1, 2, WIN_SPAWN_CONSOLE);
+    /* The compiler Forge was built with first (cl for MSVC, gcc for
+       MinGW-w64), else the other one. cl needs a Developer PowerShell (or
+       vcvars64.bat) for its INCLUDE and LIB. */
+#ifdef _MSC_VER
+    const char *compilers[] = {"cl", "gcc"};
+#else
+    const char *compilers[] = {"gcc", "cl"};
+#endif
+    const char *cc = NULL;
+    char found[1024];
+    for (int i = 0; i < 2 && !cc; i++)
+        if (win_find_program(compilers[i], found, sizeof(found))) cc = compilers[i];
+    if (!cc) {
+        fprintf(stderr, "forge: no C compiler on PATH: install Visual Studio Build Tools and use a "
+                        "Developer PowerShell (cl), or MinGW-w64 (gcc)\n");
+        unlink(temp);
+        return false;
+    }
+    char obj[1024] = "", fe[1100], fo[1100];
+    pid_t pid;
+    if (!strcmp(cc, "cl")) {
+        snprintf(obj, sizeof(obj), "%.*s.obj", (int)(strlen(temp) - 4), temp);
+        snprintf(fe, sizeof(fe), "/Fe%s", temp);
+        snprintf(fo, sizeof(fo), "/Fo%s", obj);
+        const char *cl_argv[] = {"cl", "/nologo", "/std:c11", "/O2", "/W3", source, fe, fo, NULL};
+        pid = win_spawn(cl_argv, NULL, NULL, -1, 1, 2, WIN_SPAWN_CONSOLE);
+    } else {
+        const char *gcc_argv[] = {"gcc", "-std=c11", "-O2", "-Wall", "-Wextra", source, "-o", temp, NULL};
+        pid = win_spawn(gcc_argv, NULL, NULL, -1, 1, 2, WIN_SPAWN_CONSOLE);
+    }
     if (0) {
 #else
     pid_t pid = fork();
@@ -228,6 +168,9 @@ static bool build_worker_c(const char *source, const char *output) {
         unlink(temp);
         return false;
     }
+#ifdef _WIN32
+    if (obj[0]) unlink(obj);
+#endif
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || chmod(temp, 0755) != 0 ||
         rename(temp, target) != 0) {
         fprintf(stderr, "forge: plugin worker build failed\n");
@@ -265,6 +208,7 @@ static void worker_close(PluginWorker *worker, bool terminate) {
         }
     }
     worker->running = false;
+    if (worker->pid > 0) sandbox_release(worker->pid);   /* it has been waited for */
     worker->pid = 0;
     worker->read_len = 0;
 }
@@ -605,6 +549,28 @@ static bool worker_handle_line(PluginWorker *worker, const char *line) {
     return false;
 }
 
+/* The worker closed its output. Usually it is exiting: wait a moment for its
+   status, so a clean exit(0) is not mistaken for a crash, and stop it only if
+   it is still running after that. (Under bwrap the watched process holds the
+   pipe until the worker is gone; where the worker is the watched process
+   itself, it may close its output a little before it exits.) */
+static void worker_output_closed(PluginWorker *worker) {
+    pid_t pid = worker->pid;
+    for (int i = 0; i < 50 && pid > 0; i++) {
+        int status = 0;
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            worker_close(worker, false);
+            worker->exit_status = status;
+            worker_crashed(worker, false);
+            return;
+        }
+        if (r < 0 && errno != EINTR) break;
+        usleep(1000);
+    }
+    worker_crashed(worker, true);
+}
+
 static void worker_read_available(PluginWorker *worker) {
     char incoming[512];
     size_t budget = 8192;
@@ -614,7 +580,7 @@ static void worker_read_available(PluginWorker *worker) {
         if (got < 0 && errno == EINTR) continue;
         if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (got <= 0) {
-            worker_crashed(worker, true);
+            worker_output_closed(worker);
             return;
         }
         budget -= (size_t)got;
@@ -838,11 +804,7 @@ static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
         static bool told;           /* once per run, not once per plugin or reload */
         if (!told) {
             told = true;
-#ifdef __linux__
-            worker_tell("Worker plugins not started: they need Bubblewrap (bwrap) and user namespaces%s", "");
-#else
-            worker_tell("Worker plugins not started: their sandbox (Bubblewrap) is Linux-only for now%s", "");
-#endif
+            worker_tell("%s", sandbox_unavailable_reason());
         }
         return false;
     }
@@ -854,29 +816,7 @@ static bool worker_start_as(PluginHost *ph, const char *path, const char *name,
     if (forge_pipe_cloexec(from_child) != 0) {
         close(to_child[0]); close(to_child[1]); return false;
     }
-    static SandboxArgs worker_args;
-    sandbox_args_build(&worker_args, resolved_path);
-    pid_t pid = fork();
-    if (pid == 0) {
-        struct rlimit cpu_limit = {30, 30};
-        struct rlimit memory_limit = {512u * 1024u * 1024u,
-                                      512u * 1024u * 1024u};
-        struct rlimit fd_limit = {32, 32};
-        struct rlimit core_limit = {0, 0};
-        (void)setrlimit(RLIMIT_CPU, &cpu_limit);
-        (void)setrlimit(RLIMIT_AS, &memory_limit);
-        (void)setrlimit(RLIMIT_NOFILE, &fd_limit);
-        (void)setrlimit(RLIMIT_CORE, &core_limit);
-        (void)dup2(to_child[0], STDIN_FILENO);
-        (void)dup2(from_child[1], STDOUT_FILENO);
-        close(to_child[0]); close(to_child[1]);
-        close(from_child[0]); close(from_child[1]);
-        long max_fd = sysconf(_SC_OPEN_MAX);
-        if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
-        for (int fd = STDERR_FILENO + 1; fd < max_fd; fd++) close(fd);
-        exec_worker_sandboxed(&worker_args);
-        _exit(127);
-    }
+    pid_t pid = sandbox_spawn(resolved_path, to_child[0], from_child[1]);
     close(to_child[0]); close(from_child[1]);
     if (pid < 0) {
         close(to_child[1]); close(from_child[0]); return false;

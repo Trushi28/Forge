@@ -9,7 +9,12 @@
  * What maps well is here: paths, environment, time, pipes, fds, waitpid()
  * and kill() over process handles, poll() over pipes and sockets. What does
  * not map (fork, termios) has real Windows code at the few places that use
- * it; see win_proc.c and win_console.c. */
+ * it; see win_posix.c and win_console.c.
+ *
+ * Two compilers: MinGW-w64 (gcc) and MSVC (cl). MinGW's runtime has some
+ * POSIX functions of its own that MSVC's lacks; win_posix.c implements
+ * those as forge_win_*() for both, and an MSVC build calls them by their
+ * POSIX names (the end of this file, and the headers in core/win/msvc/). */
 #ifndef FORGE_WIN_POSIX_H
 #define FORGE_WIN_POSIX_H
 #ifdef _WIN32
@@ -46,6 +51,12 @@ extern "C" {
 #endif
 #ifndef O_CLOEXEC
 #define O_CLOEXEC _O_NOINHERIT
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
 #endif
 #ifndef O_DIRECTORY
 #define O_DIRECTORY 0                     /* opening a folder fails; callers cope */
@@ -149,6 +160,37 @@ static inline pid_t fork(void) { errno = ENOSYS; return -1; }
 #ifndef _SC_OPEN_MAX
 #define _SC_OPEN_MAX 4
 static inline long sysconf(int name) { (void)name; return 2048; }
+#endif
+
+/* ── What MinGW's runtime has and MSVC's does not ─────────────── */
+int forge_win_clock_gettime(int clock_id, struct timespec *ts);   /* MONOTONIC, REALTIME */
+int forge_win_nanosleep(const struct timespec *req, struct timespec *rem);
+int forge_win_usleep(unsigned int usec);
+int forge_win_mkstemp(char *tmpl);
+char *forge_win_mkdtemp(char *tmpl);
+char *forge_win_dirname(char *path);       /* POSIX dirname(): '/' or '\\', "C:" kept */
+struct forge_win_dirent { char d_name[1024]; };
+typedef struct forge_win_dir forge_win_DIR;
+forge_win_DIR *forge_win_opendir(const char *path);
+struct forge_win_dirent *forge_win_readdir(forge_win_DIR *dir);   /* "." and ".." too */
+int forge_win_closedir(forge_win_DIR *dir);
+
+#ifdef _MSC_VER
+#ifndef CLOCK_REALTIME
+#define CLOCK_REALTIME 0
+#define CLOCK_MONOTONIC 1
+#endif
+typedef int clockid_t;
+#define clock_gettime forge_win_clock_gettime
+#define nanosleep forge_win_nanosleep
+#define usleep forge_win_usleep
+#define mkstemp forge_win_mkstemp
+#define mkdtemp forge_win_mkdtemp
+#define strtok_r strtok_s                 /* same arguments */
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#define popen _popen
+#define pclose _pclose
 #endif
 
 #ifdef __cplusplus

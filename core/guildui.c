@@ -1078,7 +1078,7 @@ void guild_send_ping(const char *target) {
 /* An appending writer for one frame's worth of escape codes. */
 typedef struct { char b[16384]; size_t n; } Out;
 
-static void out_put(Out *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void out_put(Out *o, const char *fmt, ...) FORGE_PRINTF(2, 3);
 static void out_put(Out *o, const char *fmt, ...) {
   if (o->n >= sizeof(o->b)) return;
   va_list ap;

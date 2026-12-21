@@ -1,5 +1,6 @@
 #include "pluginmgr.h"
 #include "compat.h"
+#include "sandbox.h"
 #include "registry.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -546,7 +547,7 @@ static void show_wants(const PluginInfo *pi, FILE *f) {
     char names[128];
     plugin_perm_names(missing, names, sizeof(names));
     fprintf(f, "not requested: %s, network, your files\n", missing ? names : "(none)");
-    fprintf(f, "runs in: Bubblewrap sandbox - no network, no access to your home or project, only a private empty /tmp\n");
+    fprintf(f, "runs in: %s\n", sandbox_summary());
     fprintf(f, "needs: [plugins] allow_workers = true in config.toml%s\n",
             (pi->perms & PLUGIN_PERM_READ) ? "; read also needs allow_read = true" : "");
 }

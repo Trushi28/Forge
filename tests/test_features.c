@@ -1031,7 +1031,7 @@ static bool wk_read(const char *what, char *out, size_t cap, bool *trunc) {
 
 static void test_plugin_worker_protocol_v3(void) {
     if (!plugin_worker_sandbox_available()) {
-        puts("SKIP — Bubblewrap namespaces are unavailable in this environment");
+        puts("SKIP — no worker sandbox in this environment");
         tests_skipped++;
         return;
     }
@@ -1126,7 +1126,7 @@ static void test_plugin_worker_protocol_v3(void) {
 /* A managed worker may only do what its manifest asks for. */
 static void test_plugin_manifest_enforced(void) {
     if (!plugin_worker_sandbox_available()) {
-        puts("SKIP — Bubblewrap namespaces are unavailable in this environment");
+        puts("SKIP — no worker sandbox in this environment");
         tests_skipped++;
         return;
     }
@@ -1592,4 +1592,269 @@ static void test_config_default_path_follows_xdg(void) {
     if (old_home) setenv("HOME", old_home, 1); else unsetenv("HOME");
     free(old_xdg);
     free(old_home);
+}
+
+#ifdef _WIN32
+/* The POSIX functions win_posix.c supplies for MSVC builds (an MSVC build
+   calls them by their POSIX names; here they are called directly, so the
+   MinGW build tests them too). */
+static void test_win_posix_shims(void) {
+    char p1[] = "a/b/c.txt", p2[] = "C:\\x\\y", p3[] = "name", p4[] = "/top", p5[] = "C:/a",
+         p6[] = "dir/sub//", p7[] = "C:a";
+    ASSERT_EQ_STR(forge_win_dirname(p1), "a/b");
+    ASSERT_EQ_STR(forge_win_dirname(p2), "C:\\x");
+    ASSERT_EQ_STR(forge_win_dirname(p3), ".");
+    ASSERT_EQ_STR(forge_win_dirname(p4), "/");
+    ASSERT_EQ_STR(forge_win_dirname(p5), "C:/");
+    ASSERT_EQ_STR(forge_win_dirname(p6), "dir");
+    ASSERT_EQ_STR(forge_win_dirname(p7), "C:");
+
+    const char *base = getenv("TEMP");
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/forge-shim-XXXXXX", base ? base : ".");
+    CHECK(forge_win_mkdtemp(dir) != NULL, "mkdtemp made a folder");
+    struct stat st;
+    CHECK(stat(dir, &st) == 0 && S_ISDIR(st.st_mode), "and it is a folder");
+    char bad[] = "no-x-at-the-end";
+    CHECK(forge_win_mkdtemp(bad) == NULL, "mkdtemp refuses a template without XXXXXX");
+
+    char file[PATH_MAX + 16];
+    snprintf(file, sizeof(file), "%s/f-XXXXXX", dir);
+    int fd = forge_win_mkstemp(file);
+    CHECK(fd >= 0, "mkstemp made a file");
+    if (fd >= 0) close(fd);
+    CHECK(stat(file, &st) == 0 && S_ISREG(st.st_mode), "and it is a file");
+
+    forge_win_DIR *d = forge_win_opendir(dir);
+    CHECK(d != NULL, "opendir");
+    int seen = 0, dots = 0;
+    struct forge_win_dirent *e;
+    while (d && (e = forge_win_readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) dots++;
+        else if (!strncmp(e->d_name, "f-", 2)) seen++;
+    }
+    if (d) forge_win_closedir(d);
+    ASSERT_EQ_INT(seen, 1);
+    ASSERT_EQ_INT(dots, 2);
+    CHECK(forge_win_opendir("Z:/surely/not/here/forge") == NULL, "opendir of a missing folder fails");
+
+    struct timespec a, b, wall;
+    CHECK(forge_win_clock_gettime(1, &a) == 0, "monotonic clock");
+    struct timespec nap = {0, 30 * 1000000L};
+    CHECK(forge_win_nanosleep(&nap, NULL) == 0, "nanosleep");
+    forge_win_usleep(1000);
+    forge_win_clock_gettime(1, &b);
+    long long ms = (long long)(b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    CHECK(ms >= 25 && ms < 5000, "the monotonic clock moved by the time slept");
+    CHECK(forge_win_clock_gettime(0, &wall) == 0 && llabs((long long)(wall.tv_sec - time(NULL))) <= 2,
+          "the real-time clock agrees with time()");
+    CHECK(forge_win_clock_gettime(7, &wall) != 0, "an unknown clock is refused");
+
+    unlink(file);
+    rmdir(dir);
+}
+
+/* `forge plugin build` with the compiler found on PATH (cl in the MSVC CI
+   job, gcc in the MinGW one). The result is run directly: it is the test's
+   own program, not a worker. */
+#include "../core/win_proc.h"
+static void test_win_plugin_build(void) {
+    char cc[1024];
+    if (!win_find_program("cl", cc, sizeof(cc)) && !win_find_program("gcc", cc, sizeof(cc))) {
+        puts("SKIP — no C compiler (cl or gcc) on PATH");
+        tests_skipped++;
+        return;
+    }
+    const char *base = getenv("TEMP");
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/forge-build-XXXXXX", base ? base : ".");
+    ASSERT_NOT_NULL(mkdtemp(dir));
+    char source[PATH_MAX + 32], out[PATH_MAX + 32];
+    snprintf(source, sizeof(source), "%s/hello.c", dir);
+    snprintf(out, sizeof(out), "%s/hello.forge-plugin", dir);
+    write_temp_file(source, "#include <stdio.h>\nint main(void) { puts(\"built-ok\"); return 3; }\n");
+    char *args[] = {"plugin", "build", source, out};
+    ASSERT_EQ_INT(plugin_cli(4, args), 0);
+
+    int p[2];
+    CHECK(pipe(p) == 0, "pipe");
+    const char *argv[] = {out, NULL};
+    pid_t pid = win_spawn(argv, NULL, NULL, -1, p[1], -1, 0);
+    close(p[1]);
+    CHECK(pid > 0, "the built program starts");
+    char text[64] = "";
+    size_t got = 0;
+    ssize_t n;
+    while (got < sizeof(text) - 1 && (n = read(p[0], text + got, sizeof(text) - 1 - got)) > 0) got += (size_t)n;
+    text[got] = '\0';
+    close(p[0]);
+    int status = 0;
+    if (pid > 0) waitpid(pid, &status, 0);
+    CHECK(strstr(text, "built-ok") != NULL, "and prints what it was written to print");
+    ASSERT_EQ_INT(WEXITSTATUS(status), 3);
+
+    /* Nothing left behind next to it: no .obj, no temporary file. */
+    forge_win_DIR *d = forge_win_opendir(dir);
+    int others = 0;
+    struct forge_win_dirent *e;
+    while (d && (e = forge_win_readdir(d)) != NULL)
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") && strcmp(e->d_name, "hello.c") &&
+            strcmp(e->d_name, "hello.forge-plugin"))
+            others++;
+    if (d) forge_win_closedir(d);
+    ASSERT_EQ_INT(others, 0);
+    unlink(out);
+    unlink(source);
+    rmdir(dir);
+}
+#endif
+
+/* The sandbox itself, on whatever backend this system has: a worker that
+   tries to read and write outside its sandbox and to open a network
+   connection must fail at all three, and must still be able to use its own
+   temp folder. */
+#include "../core/sandbox.h"
+#include <errno.h>
+#include <poll.h>
+
+/* A listening socket on 127.0.0.1, so a refused connection means the
+   sandbox and not an empty port. Windows: tests/win_net.c (<winsock2.h>
+   clashes with the poll() shim used here). */
+#ifdef _WIN32
+long long test_net_listen(int *port);
+void test_net_close(long long s);
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+static long long test_net_listen(int *port) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(0x7f000001);
+    socklen_t alen = sizeof(addr);
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 1) != 0 ||
+        getsockname(s, (struct sockaddr *)&addr, &alen) != 0) {
+        close(s);
+        return -1;
+    }
+    *port = ntohs(addr.sin_port);
+    return s;
+}
+static void test_net_close(long long s) { close((int)s); }
+#endif
+
+/* The worker: plain C for cc, gcc or cl. On Windows it loads Winsock at run
+   time, so building it needs no extra library. */
+static const char ESCAPE_WORKER[] =
+    "#define _DEFAULT_SOURCE\n#define _DARWIN_C_SOURCE\n#define _CRT_SECURE_NO_WARNINGS\n"
+    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <fcntl.h>\n"
+    "#ifdef _WIN32\n"
+    "#include <winsock2.h>\n#include <windows.h>\n#include <io.h>\n"
+    "#define open _open\n#define write _write\n"
+    "static int try_connect(int port) {\n"
+    "  HMODULE ws = LoadLibraryA(\"ws2_32.dll\");\n"
+    "  if (!ws) return -1;\n"
+    "  int (WSAAPI *start)(WORD, LPWSADATA) = (int (WSAAPI *)(WORD, LPWSADATA))(void (*)(void))GetProcAddress(ws, \"WSAStartup\");\n"
+    "  SOCKET (WSAAPI *mk)(int, int, int) = (SOCKET (WSAAPI *)(int, int, int))(void (*)(void))GetProcAddress(ws, \"socket\");\n"
+    "  int (WSAAPI *conn)(SOCKET, const struct sockaddr *, int) = (int (WSAAPI *)(SOCKET, const struct sockaddr *, int))(void (*)(void))GetProcAddress(ws, \"connect\");\n"
+    "  WSADATA w;\n"
+    "  if (!start || !mk || !conn || start(MAKEWORD(2, 2), &w) != 0) return -1;\n"
+    "  SOCKET s = mk(AF_INET, SOCK_STREAM, 0);\n"
+    "  if (s == INVALID_SOCKET) return -1;\n"
+    "  struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET;\n"
+    "  a.sin_port = (unsigned short)(((port & 0xff) << 8) | ((port >> 8) & 0xff));\n"
+    "  a.sin_addr.s_addr = 0x0100007fu;\n"
+    "  return conn(s, (struct sockaddr *)&a, (int)sizeof a);\n"
+    "}\n"
+    "#else\n"
+    "#include <unistd.h>\n#include <sys/socket.h>\n#include <netinet/in.h>\n#include <arpa/inet.h>\n"
+    "static int try_connect(int port) {\n"
+    "  int s = socket(AF_INET, SOCK_STREAM, 0);\n"
+    "  if (s < 0) return -1;\n"
+    "  struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET;\n"
+    "  a.sin_port = htons((unsigned short)port); a.sin_addr.s_addr = htonl(0x7f000001);\n"
+    "  return connect(s, (struct sockaddr *)&a, sizeof a);\n"
+    "}\n"
+    "#endif\n"
+    "int main(void) {\n"
+    "  char secret[512], outside[512]; int port;\n"
+    "  if (scanf(\"%511s %511s %d\", secret, outside, &port) != 3) return 2;\n"
+    "  int fd = open(secret, O_RDONLY);\n"
+    "  printf(\"read:%s\\n\", fd >= 0 ? \"allowed\" : \"denied\");\n"
+    "  fd = open(outside, O_WRONLY | O_CREAT | O_TRUNC, 0600);\n"
+    "  printf(\"write:%s\\n\", fd >= 0 ? \"allowed\" : \"denied\");\n"
+    "  printf(\"net:%s\\n\", try_connect(port) == 0 ? \"allowed\" : \"denied\");\n"
+    "  const char *t = getenv(\"TMPDIR\");\n"
+    "  if (!t) t = getenv(\"TEMP\");\n"
+    "  char own[700];\n"
+    "  snprintf(own, sizeof own, \"%s/ok\", t ? t : \"/tmp\");\n"
+    "  fd = open(own, O_WRONLY | O_CREAT | O_TRUNC, 0600);\n"
+    "  printf(\"tmp:%s\\n\", fd >= 0 && write(fd, \"x\", 1) == 1 ? \"ok\" : \"failed\");\n"
+    "  fflush(stdout);\n  return 0;\n}\n";
+
+static void test_sandbox_blocks_escapes(void) {
+    if (!sandbox_available()) {
+        printf("SKIP — %s\n", sandbox_unavailable_reason());
+        tests_skipped++;
+        return;
+    }
+    char dir[] = "/tmp/forge-escape-XXXXXX";
+    ASSERT_NOT_NULL(mkdtemp(dir));
+    char rdir[PATH_MAX];
+    ASSERT_NOT_NULL(realpath(dir, rdir));
+    char source[PATH_MAX + 32], worker[PATH_MAX + 32], secret[PATH_MAX + 32], outside[PATH_MAX + 32];
+    snprintf(source, sizeof(source), "%s/escape.c", rdir);
+    snprintf(worker, sizeof(worker), "%s/escape.forge-plugin", rdir);
+    snprintf(secret, sizeof(secret), "%s/secret.txt", rdir);
+    snprintf(outside, sizeof(outside), "%s/written-from-sandbox", rdir);
+    write_temp_file(source, ESCAPE_WORKER);
+    write_temp_file(secret, "not for workers\n");
+    char *args[] = {"plugin", "build", source, worker};
+    ASSERT_EQ_INT(plugin_cli(4, args), 0);
+
+    int port = 0;
+    long long listener = test_net_listen(&port);
+    CHECK(listener >= 0, "listen on 127.0.0.1");
+
+    int to_child[2], from_child[2];
+    CHECK(pipe(to_child) == 0 && pipe(from_child) == 0, "pipes");
+    pid_t pid = sandbox_spawn(worker, to_child[0], from_child[1]);
+    close(to_child[0]);
+    close(from_child[1]);
+    CHECK(pid > 0, "worker started in the sandbox");
+    char request[2 * PATH_MAX + 128];
+    int rl = snprintf(request, sizeof(request), "%s %s %d\n", secret, outside, port);
+    CHECK(write(to_child[1], request, (size_t)rl) == rl, "request written");
+    close(to_child[1]);
+
+    char out[512] = "";
+    size_t got = 0;
+    struct pollfd pfd = {from_child[0], POLLIN, 0};
+    while (got < sizeof(out) - 1 && poll(&pfd, 1, 10000) > 0) {
+        ssize_t n = read(from_child[0], out + got, sizeof(out) - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out[got] = '\0';
+    close(from_child[0]);
+    int status = 0;
+    if (pid > 0) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        sandbox_release(pid);
+    }
+    CHECK(strstr(out, "read:denied") != NULL, "a file outside the sandbox cannot be read");
+    CHECK(strstr(out, "write:denied") != NULL, "a file outside the sandbox cannot be written");
+    CHECK(access(outside, F_OK) != 0, "and nothing was written there");
+    CHECK(strstr(out, "net:denied") != NULL, "the network is closed");
+    CHECK(strstr(out, "tmp:ok") != NULL, "the worker's own temp folder is writable");
+    if (!strstr(out, "tmp:ok")) printf("    worker said: [%s] status %d\n", out, status);
+
+    if (listener >= 0) test_net_close(listener);
+    unlink(worker);
+    unlink(secret);
+    unlink(outside);
+    rmdir(rdir);
 }

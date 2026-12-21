@@ -16,6 +16,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* printf-style format checking where the compiler has it (GCC, clang). */
+#if defined(__GNUC__) || defined(__clang__)
+#define FORGE_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#else
+#define FORGE_PRINTF(fmt, args)
+#endif
+
 #if defined(__linux__) && !defined(FORGE_FORCE_PORTABLE)
 #define FORGE_HAVE_INOTIFY 1      /* config hot reload without polling */
 #define FORGE_HAVE_PIPE2 1

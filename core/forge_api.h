@@ -43,12 +43,21 @@ typedef void (*forge_keypress_cb)(int key, ForgeBuffer *buf);
 
 /* ── Plugin entry point macro ──────────────────────────────── */
 
+#if defined(_MSC_VER) && !defined(__clang__)
+/* Native plugins are off on Windows (see README); these let the header
+   compile there. */
+#define FORGE_PLUGIN_INIT \
+    void forge_plugin_init(void); \
+    void forge_plugin_init(void)
+#define FORGE_PLUGIN_EXPORT __declspec(dllexport)
+#else
 #define FORGE_PLUGIN_INIT \
     void forge_plugin_init(void); \
     __attribute__((constructor)) void forge_plugin_init(void)
 
 /* Alternate explicit registration */
 #define FORGE_PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
 
 /* ── Event registration ────────────────────────────────────── */
 

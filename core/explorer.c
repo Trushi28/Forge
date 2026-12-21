@@ -1,4 +1,5 @@
 #include "explorer.h"
+#include "compat.h"
 #include "git.h"
 #include "input.h"
 #include "utf8.h"
@@ -358,7 +359,7 @@ static void o_put(Out *o, const char *s, size_t n) {
     o->len += n;
 }
 
-__attribute__((format(printf, 2, 3)))
+FORGE_PRINTF(2, 3)
 static void o_fmt(Out *o, const char *fmt, ...) {
     char tmp[512];
     va_list ap;

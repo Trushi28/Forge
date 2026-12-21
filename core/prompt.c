@@ -1,4 +1,5 @@
 #include "prompt.h"
+#include "compat.h"
 #include "input.h"
 #include "utf8.h"
 #include <ctype.h>
@@ -143,7 +144,7 @@ static void out(const char *s, size_t n) {
     if (n) (void)write(STDOUT_FILENO, s, n);
 }
 
-__attribute__((format(printf, 1, 2)))
+FORGE_PRINTF(1, 2)
 static void outf(const char *fmt, ...) {
     char buf[512];
     va_list ap;

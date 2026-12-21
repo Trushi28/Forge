@@ -6617,7 +6617,7 @@ int main(int argc, char **argv) {
 
     /* Config hot-reload using inotify or fallback timer */
     if (E.config_inotify_fd != -1) {
-      char ibuf[4096] __attribute__ ((aligned(8)));
+      _Alignas(8) char ibuf[4096];
       ssize_t ilen = read(E.config_inotify_fd, ibuf, sizeof(ibuf));
       if (ilen > 0) {
         bool workers_were_enabled = E.cfg.allow_plugin_workers;

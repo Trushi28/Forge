@@ -3,7 +3,9 @@
 #include <ctype.h>
 /* Regex search needs POSIX regex with REG_STARTEND (glibc, macOS, the BSDs,
    MSYS2's libsystre). Without it, regex mode says so instead of searching. */
-#if defined(__has_include)
+#if defined(_WIN32)
+   /* not used on Windows (see below), and MSVC has no <regex.h> */
+#elif defined(__has_include)
 #  if __has_include(<regex.h>)
 #    include <regex.h>
 #  endif

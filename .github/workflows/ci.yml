@@ -23,13 +23,13 @@ jobs:
         # plugin sandbox (and its tests) need them.
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
-    # Same flags as exec_worker_sandboxed() in core/plugin.c, with stderr
+    # Same flags as sandbox_args_build() in core/sandbox.c, with stderr
     # visible, so a runner that cannot start the real sandbox says why here
     # instead of surfacing later as a skipped test.
     - name: Check the plugin sandbox can start
       run: |
         uname -r; cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true
-        # Mirror the host's /lib, /lib64, /bin layout, as core/plugin.c does:
+        # Mirror the host's /lib, /lib64, /bin layout, as core/sandbox.c does:
         # Ubuntu's /lib64 -> usr/lib64 holds the ELF loader, Arch's does not.
         compat=()
         for p in /lib /lib64 /bin /sbin; do
@@ -144,8 +144,8 @@ jobs:
       run: make test
 
   # ── macOS ───────────────────────────────────────────────────
-  # No Bubblewrap here, so worker plugins stay off and the sandbox tests
-  # print SKIP; everything else must pass. The co-editing e2e reads /proc to
+  # Worker plugins run under Seatbelt here, so the sandbox tests (escape
+  # attempts included) must run, not SKIP. The co-editing e2e reads /proc to
   # find its daemons, so it runs on Linux only.
   macos:
     runs-on: macos-latest
@@ -159,7 +159,19 @@ jobs:
       run: make -j"$(sysctl -n hw.ncpu)"
 
     - name: Run C core tests
-      run: make test
+      run: |
+        set +e
+        make test 2>&1 | tee test.out
+        rc=${PIPESTATUS[0]}
+        grep -nE "SKIP|FAIL|Assertion|worker said" test.out || true
+        if [ "$rc" -ne 0 ]; then echo "::error::make test exited $rc"; exit "$rc"; fi
+        if grep -q "SKIP" test.out; then echo "::error::a sandbox test was skipped"; exit 1; fi
+
+    # Only when the tests failed: find what the Seatbelt profile is missing,
+    # one logged denial at a time (see the script).
+    - name: Diagnose the Seatbelt sandbox
+      if: failure()
+      run: tests/seatbelt-discover.sh
 
     - name: Run sanitizer tests
       run: make fuzz
@@ -212,3 +224,70 @@ jobs:
         cargo build
         cargo test
         cargo clippy --all-targets -- -D warnings
+
+  # ── Windows, native: MSVC through CMake ─────────────────────
+  # The build people download: forge.exe and forge-net.exe, both compiled by
+  # MSVC, in a zip kept with the run (see docs/WINDOWS.md).
+  windows-msvc:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - uses: actions/checkout@v4
+
+    # What a "Developer PowerShell" sets up (cl, the SDK, Ninja), found with
+    # Microsoft's vswhere and kept for the later steps.
+    - name: Set up MSVC
+      run: |
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+          -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $vs) { throw "no Visual Studio with the C++ tools" }
+        cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+          if ($_ -match '^([^=]+)=(.*)$') { "$($matches[1])=$($matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
+        }
+
+    - name: Build
+      run: |
+        where.exe cl
+        $gen = if (Get-Command ninja -ErrorAction SilentlyContinue) { "Ninja" } else { "NMake Makefiles" }
+        cmake -S . -B build-msvc -G $gen -DCMAKE_BUILD_TYPE=Release
+        cmake --build build-msvc
+
+    # The tests write under \tmp, as on Linux. The worker sandbox tests SKIP
+    # until Windows has one; the plugin build test must run (with cl).
+    - name: Run C core tests
+      run: |
+        New-Item -ItemType Directory -Force -Path \tmp | Out-Null
+        .\build-msvc\test_forge.exe 2>&1 | Tee-Object -FilePath test.out
+        $rc = $LASTEXITCODE
+        Select-String -Path test.out -Pattern "SKIP|FAIL|Assertion" | ForEach-Object { $_.Line }
+        if ($rc -ne 0) { Write-Output "::error::test_forge exited $rc"; exit $rc }
+        if (Select-String -Path test.out -Pattern "test_win_plugin_build.*SKIP" -Quiet) {
+          Write-Output "::error::the plugin build test was skipped (cl not found)"; exit 1
+        }
+
+    - name: Smoke test
+      run: .\build-msvc\forge.exe --version
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Build and test forge-net
+      run: |
+        cd net
+        cargo build --release
+        cargo test --release
+
+    - name: Package
+      run: |
+        $dir = "forge-windows-x64"
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Copy-Item build-msvc\forge.exe, net\target\release\forge-net.exe, README.md, SECURITY.md, CHANGELOG.md, docs\WINDOWS.md -Destination $dir
+        Get-ChildItem $dir
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: forge-windows-x64
+        path: forge-windows-x64/
+        retention-days: 30
