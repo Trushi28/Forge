@@ -259,6 +259,9 @@ static const char SEATBELT_PROFILE[] =
     "(allow file-read* file-write* (subpath (param \"TMP\")))\n"
     /* what the dynamic loader and the C library need */
     "(allow file-read-metadata)\n"
+    /* /usr/bin/true reads it at start-up (macOS CI denial log); it lists
+       only the names of the top-level folders */
+    "(allow file-read-data (literal \"/\"))\n"
     "(allow file-read*\n"
     "  (subpath \"/usr/lib\") (subpath \"/usr/share\") (subpath \"/System/Library\")\n"
     "  (subpath \"/System/Cryptexes\") (subpath \"/System/Volumes/Preboot/Cryptexes\")\n"

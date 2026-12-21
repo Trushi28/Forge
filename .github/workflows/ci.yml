@@ -166,27 +166,11 @@ jobs:
         if [ "$rc" -ne 0 ]; then echo "::error::make test exited $rc"; exit "$rc"; fi
         if grep -q "SKIP" test.out; then echo "::error::a sandbox test was skipped"; exit 1; fi
 
-    # Only when the tests failed: run sandbox-exec by hand with Forge's exact
-    # profile, and show what Seatbelt denied (macOS logs every denial).
+    # Only when the tests failed: find what the Seatbelt profile is missing,
+    # one logged denial at a time (see the script).
     - name: Diagnose the Seatbelt sandbox
       if: failure()
-      run: |
-        set +e
-        printf '#include "core/sandbox.c"\nint main(void) { fputs(SEATBELT_PROFILE, stdout); return 0; }\n' > /tmp/profile.c
-        cc -D_DARWIN_C_SOURCE -Icore -w -o /tmp/profile /tmp/profile.c && /tmp/profile > /tmp/forge.sb
-        echo "--- profile"; cat /tmp/forge.sb
-        T=$(mktemp -d); T=$(cd "$T" && pwd -P)
-        echo "--- 1. allow-everything profile (is sandbox-exec usable here?)"
-        sandbox-exec -p '(version 1)(allow default)' /usr/bin/true; echo "exit $?"
-        echo "--- 2. Forge's profile, as Forge runs it"
-        env -i HOME="$T" TMPDIR="$T/" PATH=/usr/bin:/bin \
-          sandbox-exec -D TMP="$T" -D WORKER=/usr/bin/true -p "$(cat /tmp/forge.sb)" /usr/bin/true; echo "exit $?"
-        echo "--- 3. Forge's profile plus Apple's system.sb"
-        sandbox-exec -D TMP="$T" -D WORKER=/usr/bin/true \
-          -p "$(printf '%s\n(import "system.sb")\n' "$(cat /tmp/forge.sb)")" /usr/bin/true; echo "exit $?"
-        echo "--- Seatbelt denials in the last 5 minutes"
-        log show --last 5m --style compact --predicate 'eventMessage CONTAINS "deny("' 2>/dev/null | tail -60
-        exit 0
+      run: tests/seatbelt-discover.sh
 
     - name: Run sanitizer tests
       run: make fuzz
