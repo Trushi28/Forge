@@ -125,8 +125,8 @@ void collab_send_cursor(void) {
   if (E.cy == E.collab_sent_line && E.cx == E.collab_sent_col) return;
   struct timespec now;
   get_time(&now);
-  long ms = (now.tv_sec - E.collab_cursor_sent.tv_sec) * 1000 +
-            (now.tv_nsec - E.collab_cursor_sent.tv_nsec) / 1000000;
+  long long ms = (long long)(now.tv_sec - E.collab_cursor_sent.tv_sec) * 1000 +
+                 (now.tv_nsec - E.collab_cursor_sent.tv_nsec) / 1000000;
   if (ms < 120) return;
   char color[8] = "";
   unsigned char rgb[3];

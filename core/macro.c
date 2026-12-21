@@ -31,8 +31,11 @@ bool macro_record(Macro *m, int key) {
 bool macro_play(Macro *m, int times) {
     if (m->len <= 0 || macro_playing(m) || m->recording) return false;
     if (times < 1) times = 1;
-    long total = (long)m->len * times;
-    if (total > MACRO_MAX_REPLAY) total = (MACRO_MAX_REPLAY / m->len) * (long)m->len;
+    /* Capped before multiplying: len * times can pass 2^31, and long is 32
+       bits on Windows. */
+    long total;
+    if (times > MACRO_MAX_REPLAY / m->len) total = (long)(MACRO_MAX_REPLAY / m->len) * m->len;
+    else total = (long)m->len * times;
     if (total <= 0) return false;
     m->queue_left = total;
     m->queue_pos = 0;

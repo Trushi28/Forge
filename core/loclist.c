@@ -138,10 +138,11 @@ static bool have_program(const char *name) {
     return found;
 }
 
-static long now_ms(void) {
+/* 64 bits: long is 32 bits on Windows, too small for the uptime in ms. */
+static long long now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 int loclist_search(LocList *ll, const char *root, const char *pattern,
@@ -221,10 +222,10 @@ int loclist_search(LocList *ll, const char *root, const char *pattern,
     size_t acc_len = 0, acc_cap = 0;
     char ebuf[256];
     size_t elen = 0;
-    long deadline = now_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
+    long long deadline = now_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
     bool timed_out = false, out_open = true, err_open = true;
     while (out_open || err_open) {
-        long left = deadline - now_ms();
+        long long left = deadline - now_ms();
         if (left <= 0) { timed_out = true; break; }
         struct pollfd pf[2] = {{out[0], POLLIN, 0}, {errp[0], POLLIN, 0}};
         int pr = poll(pf, 2, (int)(left > 200 ? 200 : left));

@@ -619,12 +619,19 @@ void get_time(struct timespec *ts) {
   clock_gettime(CLOCK_MONOTONIC, ts);
 }
 
+/* Milliseconds from a to b, held at LONG_MAX: long is 32 bits on Windows,
+   and a timestamp still at zero is the whole uptime away (over 24.8 days
+   that passes 2^31 ms). */
+static long ms_clamp(long long ms) {
+  return ms > LONG_MAX ? LONG_MAX : ms < LONG_MIN ? LONG_MIN : (long)ms;
+}
+
 /* Returns milliseconds elapsed since `since` */
 long ms_since(struct timespec *since) {
   struct timespec now;
   get_time(&now);
-  return (now.tv_sec - since->tv_sec) * 1000 +
-         (now.tv_nsec - since->tv_nsec) / 1000000;
+  return ms_clamp((long long)(now.tv_sec - since->tv_sec) * 1000 +
+                  (now.tv_nsec - since->tv_nsec) / 1000000);
 }
 
 /* ipc_send_kv("TYPE", "key", "value", ..., NULL): a flat message to forge-net. */
@@ -2166,7 +2173,7 @@ static void render_tabs_widget(Rect rc) {
 static char g_ex_target[PATH_MAX];  /* path the pending explorer prompt acts on */
 
 static long ms_between(const struct timespec *a, const struct timespec *b) {
-  return (b->tv_sec - a->tv_sec) * 1000L + (b->tv_nsec - a->tv_nsec) / 1000000L;
+  return ms_clamp((long long)(b->tv_sec - a->tv_sec) * 1000 + (b->tv_nsec - a->tv_nsec) / 1000000);
 }
 
 static void refresh_git_status(bool force) {
