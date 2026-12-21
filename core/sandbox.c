@@ -47,25 +47,66 @@ static pid_t spawn_prepared(const char *const *argv, const char *const *envp,
     return pid;
 }
 
-/* Run a probe command with stdin/stdout/stderr on /dev/null; true if it
-   exited 0. */
+/* Why the probe failed: the first line the sandbox tool printed, or how it
+   ended. Shown in the "not started" message. */
+static char g_probe_error[200];
+
+/* Run a probe command with stdin/stdout on /dev/null; true if it exited 0.
+   Its stderr is kept (first line) for g_probe_error. */
 static bool probe_ok(const char *const *argv, const char *const *envp) {
+    g_probe_error[0] = '\0';
     int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (null_fd < 0) return false;
+    int err[2];
+    if (forge_pipe_cloexec(err) != 0) { close(null_fd); return false; }
     pid_t pid = fork();
     if (pid == 0) {
-        (void)dup2(null_fd, STDERR_FILENO);
+        (void)dup2(err[1], STDERR_FILENO);
         child_prepare(null_fd, null_fd);
         execve(argv[0], (char *const *)argv, (char *const *)envp);
         _exit(127);
     }
     close(null_fd);
-    if (pid < 0) return false;
+    close(err[1]);
+    if (pid < 0) { close(err[0]); return false; }
+    char buf[sizeof(g_probe_error)];
+    size_t got = 0;
+    for (;;) {
+        ssize_t n = read(err[0], buf + got, sizeof(buf) - 1 - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+        if (got == sizeof(buf) - 1) {           /* enough; drain the rest */
+            char sink[256];
+            while ((n = read(err[0], sink, sizeof(sink))) > 0 || (n < 0 && errno == EINTR)) {}
+            break;
+        }
+    }
+    close(err[0]);
+    buf[got] = '\0';
+    buf[strcspn(buf, "\r\n")] = '\0';
+    for (char *c = buf; *c; c++) if ((unsigned char)*c < 0x20) *c = ' ';
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) return false;
     }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (!ok) {
+        if (buf[0]) snprintf(g_probe_error, sizeof(g_probe_error), "%s", buf);
+        else if (WIFSIGNALED(status))
+            snprintf(g_probe_error, sizeof(g_probe_error), "the probe was killed by signal %d", WTERMSIG(status));
+        else if (WIFEXITED(status))
+            snprintf(g_probe_error, sizeof(g_probe_error), "the probe exited with status %d", WEXITSTATUS(status));
+    }
+    return ok;
+}
+
+/* "<base>" or "<base> (<why>)" */
+static const char *with_probe_error(const char *base) {
+    static char msg[400];
+    if (!g_probe_error[0]) return base;
+    snprintf(msg, sizeof(msg), "%s (%s)", base, g_probe_error);
+    return msg;
 }
 
 static int g_available = -1;     /* -1: not probed yet */
@@ -182,7 +223,9 @@ const char *sandbox_summary(void) {
 }
 
 const char *sandbox_unavailable_reason(void) {
-    return "Worker plugins not started: they need Bubblewrap (bwrap) and user namespaces";
+    if (!g_bwrap_path[0] && g_available == 0)
+        return "Worker plugins not started: they need Bubblewrap (bwrap), which is not installed";
+    return with_probe_error("Worker plugins not started: they need Bubblewrap (bwrap) and user namespaces");
 }
 
 pid_t sandbox_spawn(const char *path, int stdin_fd, int stdout_fd) {
@@ -301,7 +344,7 @@ const char *sandbox_summary(void) {
 }
 
 const char *sandbox_unavailable_reason(void) {
-    return "Worker plugins not started: the Seatbelt sandbox (sandbox-exec) could not start";
+    return with_probe_error("Worker plugins not started: the Seatbelt sandbox (sandbox-exec) could not start");
 }
 
 pid_t sandbox_spawn(const char *path, int stdin_fd, int stdout_fd) {
@@ -344,7 +387,7 @@ const char *sandbox_unavailable_reason(void) {
 }
 pid_t sandbox_spawn(const char *path, int stdin_fd, int stdout_fd) {
     (void)path; (void)stdin_fd; (void)stdout_fd;
-    (void)spawn_prepared; (void)probe_ok; (void)g_available;
+    (void)spawn_prepared; (void)probe_ok; (void)g_available; (void)with_probe_error;
     return -1;
 }
 void sandbox_release(pid_t pid) { (void)pid; }
