@@ -147,10 +147,20 @@ static void build_env(wchar_t *out, size_t cap, const wchar_t *folder, const wch
     out[len] = L'\0';
 }
 
+/* Only for the probe's diagnosis: leave one part of the sandbox out. */
+#define LEAVE_OUT_CONTAINER 1u
+#define LEAVE_OUT_JOB 2u
+
 /* Start exe in the container with the three handles as its stdin, stdout
-   and stderr, and put it in a job. Returns the process (running) and job. */
+   and stderr, and put it in a job. Returns the process (running) and job
+   (NULL with LEAVE_OUT_JOB).
+
+   The process has no console at all (DETACHED_PROCESS): a worker talks
+   through pipes, and a console would need a console host started inside
+   the container, which cannot reach the desktop there and fails the
+   process at start with STATUS_DLL_INIT_FAILED. */
 static bool start_contained(PSID sid, const wchar_t *exe, wchar_t *cmdline, const wchar_t *cwd,
-                            const wchar_t *env, HANDLE in, HANDLE out, HANDLE errh,
+                            const wchar_t *env, HANDLE in, HANDLE out, HANDLE errh, unsigned leave_out,
                             PROCESS_INFORMATION *pi, HANDLE *job_out, char *err, size_t err_cap) {
     HANDLE list[3];
     int count = 0;
@@ -170,8 +180,9 @@ static bool start_contained(PSID sid, const wchar_t *exe, wchar_t *cmdline, cons
     bool ok = attrs && InitializeProcThreadAttributeList(attrs, 3, 0, &size) &&
               UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
                                         (SIZE_T)count * sizeof(HANDLE), NULL, NULL) &&
-              UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps,
-                                        sizeof caps, NULL, NULL);
+              ((leave_out & LEAVE_OUT_CONTAINER) ||
+               UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps,
+                                         sizeof caps, NULL, NULL));
     /* No child processes (Windows 10 1709 and later); the job's one-process
        limit covers older systems. */
     if (ok)
@@ -192,7 +203,7 @@ static bool start_contained(PSID sid, const wchar_t *exe, wchar_t *cmdline, cons
     si.lpAttributeList = attrs;
     memset(pi, 0, sizeof *pi);
     ok = CreateProcessW(exe, cmdline, NULL, NULL, TRUE,
-                        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW |
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS |
                             CREATE_UNICODE_ENVIRONMENT,
                         (LPVOID)env, cwd, &si.StartupInfo, pi);
     DWORD create_error = ok ? 0 : GetLastError();
@@ -202,6 +213,11 @@ static bool start_contained(PSID sid, const wchar_t *exe, wchar_t *cmdline, cons
         set_err(err, err_cap, "cannot start a program in the AppContainer", create_error);
         SetLastError(create_error);           /* for the caller, after the calls above */
         return false;
+    }
+    *job_out = NULL;
+    if (leave_out & LEAVE_OUT_JOB) {
+        ResumeThread(pi->hThread);
+        return true;
     }
     HANDLE job = make_job(err, err_cap);
     if (!job || !AssignProcessToJobObject(job, pi->hProcess)) {
@@ -218,6 +234,30 @@ static bool start_contained(PSID sid, const wchar_t *exe, wchar_t *cmdline, cons
     ResumeThread(pi->hThread);
     *job_out = job;
     return true;
+}
+
+/* Run the probe program and wait for it: 1 and its exit code, 0 if it did
+   not finish, -1 if it did not start (GetLastError says why). */
+static int probe_run(PSID sid, const wchar_t *exe, const wchar_t *cmdline, const wchar_t *cwd,
+                     const wchar_t *env, HANDLE nul, unsigned leave_out, DWORD *code, char *err, size_t cap) {
+    wchar_t line[2 * MAX_PATH + 128];        /* CreateProcessW may write to it */
+    PROCESS_INFORMATION pi;
+    HANDLE job = NULL;
+    wcscpy(line, cmdline);
+    if (!start_contained(sid, exe, line, cwd, env, nul, nul, nul, leave_out, &pi, &job, err, cap)) return -1;
+    int result = 1;
+    if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) {
+        if (job) TerminateJobObject(job, 1);
+        else TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        result = 0;
+    } else if (!GetExitCodeProcess(pi.hProcess, code)) {
+        *code = 0;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job);
+    return result;
 }
 
 bool win_sandbox_probe(char *err, size_t cap) {
@@ -256,46 +296,31 @@ bool win_sandbox_probe(char *err, size_t cap) {
         SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
         HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  &sa, OPEN_EXISTING, 0, NULL);
-        PROCESS_INFORMATION pi;
-        HANDLE job = NULL;
-        bool started = nul != INVALID_HANDLE_VALUE &&
-                       start_contained(sid, exe, cmdline, tmp, env, nul, nul, nul, &pi, &job, err, cap);
-        if (!started && GetLastError() == ERROR_ENVVAR_NOT_FOUND && nul != INVALID_HANDLE_VALUE) {
-            /* Only to name the cause: with our whole environment does it
-               start? Workers never get that environment either way. */
-            PROCESS_INFORMATION full;
-            HANDLE full_job = NULL;
-            char ignored[64];
-            wchar_t again[2 * MAX_PATH + 128];
-            wcscpy(again, cmdline);
-            bool with_ours = start_contained(sid, exe, again, tmp, NULL, nul, nul, nul, &full, &full_job,
-                                             ignored, sizeof ignored);
-            if (with_ours) {
-                TerminateJobObject(full_job, 1);
-                WaitForSingleObject(full.hProcess, 5000);
-                CloseHandle(full.hThread);
-                CloseHandle(full.hProcess);
-                CloseHandle(full_job);
-            }
-            set_err(err, cap, with_ours ? "the worker environment lacks a variable Windows needs"
-                                        : "cannot start a program in the AppContainer",
-                    ERROR_ENVVAR_NOT_FOUND);
-        }
-        if (started) {
-            DWORD code = 0;
-            if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) {
-                TerminateJobObject(job, 1);
-                set_err(err, cap, "the sandbox probe did not finish", 0);
-            } else if (GetExitCodeProcess(pi.hProcess, &code) && code == 7) {
-                ok = true;
-            } else if (code == 1) {
-                set_err(err, cap, "this system starts AppContainers without enforcing them", 0);
-            } else {
-                set_err(err, cap, "a program in the AppContainer did not run", code);
-            }
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            CloseHandle(job);
+        DWORD code = 0;
+        int run = -1;
+        if (nul == INVALID_HANDLE_VALUE) set_err(err, cap, "cannot open NUL", GetLastError());
+        else run = probe_run(sid, exe, cmdline, tmp, env, nul, 0, &code, err, cap);
+        if (run == 1 && code == 7) {
+            ok = true;
+        } else if (run == 1 && code == 1) {
+            set_err(err, cap, "this system starts AppContainers without enforcing them", 0);
+        } else if (run == 0) {
+            set_err(err, cap, "the sandbox probe did not finish", 0);
+        } else if (run == 1 || GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+            /* It started but died, or would not start: run it again with one
+               part of the sandbox left out, only to name the part at fault.
+               No worker ever runs like this. */
+            DWORD failed = run == 1 ? code : ERROR_ENVVAR_NOT_FOUND, c2 = 0, c3 = 0;
+            char ignored[200];
+            int no_job = probe_run(sid, exe, cmdline, tmp, env, nul, LEAVE_OUT_JOB, &c2, ignored, sizeof ignored);
+            int no_box = probe_run(sid, exe, cmdline, tmp, env, nul, LEAVE_OUT_CONTAINER, &c3, ignored,
+                                   sizeof ignored);
+            const char *why = no_job == 1 && (c2 == 7 || c2 == 1)
+                                  ? "the job object's limits stop the program in the AppContainer"
+                              : no_box == 1 && (c3 == 7 || c3 == 1)
+                                  ? "a program does not start in an AppContainer here"
+                                  : "the probe program does not start even outside the sandbox";
+            set_err(err, cap, why, failed);
         }
         if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
         FreeSid(sid);
@@ -339,7 +364,7 @@ pid_t win_sandbox_spawn(const char *worker, int in_fd, int out_fd) {
         PROCESS_INFORMATION pi;
         HANDLE job = NULL;
         if (in && out && nul != INVALID_HANDLE_VALUE &&
-            start_contained(sid, exe, cmdline, tmp, env, in, out, nul, &pi, &job, err, sizeof err)) {
+            start_contained(sid, exe, cmdline, tmp, env, in, out, nul, 0, &pi, &job, err, sizeof err)) {
             CloseHandle(pi.hThread);
             pid = win_child_adopt(pi.hProcess, pi.dwProcessId, job);
             if (pid < 0) {
