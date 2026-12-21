@@ -89,6 +89,12 @@ target_link_libraries(forge PRIVATE forge_settings)
 add_executable(test_forge tests/test_main.c tests/win_net.c $<TARGET_OBJECTS:forge_core>)
 target_link_libraries(test_forge PRIVATE forge_settings)
 
+# Starts forge.exe in a real console and reads the screen back (CI runs it).
+add_executable(win_screen_check tests/win_screen_check.c)
+if(MSVC)
+  target_compile_options(win_screen_check PRIVATE /utf-8 /W3)
+endif()
+
 enable_testing()
 # From the source folder: the tests read examples and docs by relative path.
 add_test(NAME forge_core_tests COMMAND test_forge WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

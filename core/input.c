@@ -84,7 +84,7 @@ void input_set_erase_is_ctrl_h(bool on) { erase_is_ctrl_h = on; }
 void input_enable_raw_mode(void) {
 #ifdef _WIN32
   if (!win_console_raw()) {
-    fprintf(stderr, "forge: needs a console (Windows Terminal, cmd or PowerShell)\n");
+    fprintf(stderr, "%s\n", win_console_error());
     exit(1);
   }
   atexit(input_disable_raw_mode);

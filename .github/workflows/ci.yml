@@ -270,6 +270,13 @@ jobs:
     - name: Smoke test
       run: .\build-msvc\forge.exe --version
 
+    # The editor in a real Windows console: its text must be on screen and
+    # no escape sequence printed as text (see tests/win_screen_check.c).
+    - name: Check the screen in a real console
+      run: |
+        .\build-msvc\win_screen_check.exe .\build-msvc\forge.exe
+        if ($LASTEXITCODE -ne 0) { exit 1 }
+
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
 

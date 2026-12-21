@@ -139,10 +139,17 @@ static void fill(int timeout_ms) {
     for (DWORD i = 0; i < n; i++) take_record(&recs[i]);
 }
 
+static const char *g_error = "";
+
+const char *win_console_error(void) { return g_error; }
+
 bool win_console_raw(void) {
     g_in = GetStdHandle(STD_INPUT_HANDLE);
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (!GetConsoleMode(g_in, &g_in_mode) || !GetConsoleMode(g_out, &g_out_mode)) return false;
+    if (!GetConsoleMode(g_in, &g_in_mode) || !GetConsoleMode(g_out, &g_out_mode)) {
+        g_error = "forge: needs a console (Windows Terminal, cmd or PowerShell)";
+        return false;
+    }
     g_in_cp = GetConsoleCP();
     g_out_cp = GetConsoleOutputCP();
     g_saved = true;
@@ -155,6 +162,15 @@ bool win_console_raw(void) {
                 DISABLE_NEWLINE_AUTO_RETURN;
     if (!SetConsoleMode(g_out, out))
         SetConsoleMode(g_out, g_out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    /* The screen is drawn with escape sequences. A console without them
+       (before Windows 10 1809) would print them as text, so stop here. */
+    DWORD now = 0;
+    if (!GetConsoleMode(g_out, &now) || !(now & ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+        win_console_restore();
+        g_error = "forge: this console cannot show escape sequences; Forge needs Windows 10 1809 "
+                  "or later (Windows Terminal, or the console of cmd or PowerShell)";
+        return false;
+    }
 
     /* Raw input: no line editing, no echo, no Ctrl+C signal; the window size
        changes come as records. */
