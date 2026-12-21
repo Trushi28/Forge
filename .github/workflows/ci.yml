@@ -22,13 +22,13 @@ jobs:
         # plugin sandbox (and its tests) need them.
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
-    # Same flags as exec_worker_sandboxed() in core/plugin.c, with stderr
+    # Same flags as sandbox_args_build() in core/sandbox.c, with stderr
     # visible, so a runner that cannot start the real sandbox says why here
     # instead of surfacing later as a skipped test.
     - name: Check the plugin sandbox can start
       run: |
         uname -r; cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true
-        # Mirror the host's /lib, /lib64, /bin layout, as core/plugin.c does:
+        # Mirror the host's /lib, /lib64, /bin layout, as core/sandbox.c does:
         # Ubuntu's /lib64 -> usr/lib64 holds the ELF loader, Arch's does not.
         compat=()
         for p in /lib /lib64 /bin /sbin; do
@@ -143,8 +143,8 @@ jobs:
       run: make test
 
   # ── macOS ───────────────────────────────────────────────────
-  # No Bubblewrap here, so worker plugins stay off and the sandbox tests
-  # print SKIP; everything else must pass. The co-editing e2e reads /proc to
+  # Worker plugins run under Seatbelt here, so the sandbox tests (escape
+  # attempts included) must run, not SKIP. The co-editing e2e reads /proc to
   # find its daemons, so it runs on Linux only.
   macos:
     runs-on: macos-latest
@@ -158,7 +158,13 @@ jobs:
       run: make -j"$(sysctl -n hw.ncpu)"
 
     - name: Run C core tests
-      run: make test
+      run: |
+        set +e
+        make test 2>&1 | tee test.out
+        rc=${PIPESTATUS[0]}
+        grep -nE "SKIP|FAIL|Assertion|worker said" test.out || true
+        if [ "$rc" -ne 0 ]; then echo "::error::make test exited $rc"; exit "$rc"; fi
+        if grep -q "SKIP" test.out; then echo "::error::a sandbox test was skipped"; exit 1; fi
 
     - name: Run sanitizer tests
       run: make fuzz

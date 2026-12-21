@@ -285,12 +285,14 @@ int registry_search_cli(int argc, char **argv) {
   int nl = 0, nf = 0;
   bool from_cache = false;
   char *text = load_registry(offline, &from_cache);
+  bool have_list = text != NULL;
   if (text) {
     RegistryEntry all[256];
     int n = registry_parse(text, all, 256);
     for (int i = 0; i < n; i++)
       if (registry_matches(&all[i], term)) listed[nl++] = all[i];
     free(text);
+    text = NULL;
   } else {
     fprintf(stderr, "forge: could not read the plugin list%s\n",
             offline ? " (no cached copy yet; run once without --offline)" : "");
@@ -318,7 +320,7 @@ int registry_search_cli(int argc, char **argv) {
 
   if (nl + nf == 0) {
     printf("No plugins match \"%s\".\n", term);
-    return text || !offline ? 0 : 1;
+    return have_list || !offline ? 0 : 1;
   }
   if (from_cache) printf("(plugin list from the local cache)\n");
   for (int i = 0; i < nl; i++) print_entry(&listed[i]);

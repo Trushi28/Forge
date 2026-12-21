@@ -12,8 +12,7 @@ DESTDIR ?=
 # Xcode's command line tools provide cc/make; Homebrew provides pkg-config,
 # libgit2, utf8proc and tree-sitter (`brew install pkg-config libgit2
 # utf8proc tree-sitter`), and Homebrew's pkg-config already knows its prefix.
-# Worker plugins stay off: there is no Bubblewrap, and Forge does not run
-# them unsandboxed.
+# Worker plugins run under Seatbelt (/usr/bin/sandbox-exec, see core/sandbox.c).
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
   CC = cc
@@ -87,6 +86,7 @@ SRCS = $(SRCDIR)/arena.c      \
        $(SRCDIR)/undo.c       \
        $(SRCDIR)/git.c        \
        $(SRCDIR)/plugin.c     \
+       $(SRCDIR)/sandbox.c    \
        $(SRCDIR)/forgescript.c \
        $(SRCDIR)/ipc.c        \
        $(SRCDIR)/globals.c    \

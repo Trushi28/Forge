@@ -1000,7 +1000,7 @@ static bool wk_read(const char *what, char *out, size_t cap, bool *trunc) {
 
 static void test_plugin_worker_protocol_v3(void) {
     if (!plugin_worker_sandbox_available()) {
-        puts("SKIP — Bubblewrap namespaces are unavailable in this environment");
+        puts("SKIP — no worker sandbox in this environment");
         tests_skipped++;
         return;
     }
@@ -1095,7 +1095,7 @@ static void test_plugin_worker_protocol_v3(void) {
 /* A managed worker may only do what its manifest asks for. */
 static void test_plugin_manifest_enforced(void) {
     if (!plugin_worker_sandbox_available()) {
-        puts("SKIP — Bubblewrap namespaces are unavailable in this environment");
+        puts("SKIP — no worker sandbox in this environment");
         tests_skipped++;
         return;
     }
@@ -1553,4 +1553,109 @@ static void test_config_default_path_follows_xdg(void) {
     if (old_home) setenv("HOME", old_home, 1); else unsetenv("HOME");
     free(old_xdg);
     free(old_home);
+}
+
+/* The sandbox itself, on whatever backend this system has: a worker that
+   tries to read and write outside its sandbox and to open a network
+   connection must fail at all three, and must still be able to use its own
+   temp folder. */
+#include "../core/sandbox.h"
+#include <errno.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
+static const char ESCAPE_WORKER[] =
+    "#define _DEFAULT_SOURCE\n#define _DARWIN_C_SOURCE\n"
+    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <fcntl.h>\n"
+    "#include <unistd.h>\n#include <sys/socket.h>\n#include <netinet/in.h>\n#include <arpa/inet.h>\n"
+    "int main(void) {\n"
+    "  char secret[512], outside[512]; int port;\n"
+    "  if (scanf(\"%511s %511s %d\", secret, outside, &port) != 3) return 2;\n"
+    "  int fd = open(secret, O_RDONLY);\n"
+    "  printf(\"read:%s\\n\", fd >= 0 ? \"allowed\" : \"denied\");\n"
+    "  fd = open(outside, O_WRONLY | O_CREAT | O_TRUNC, 0600);\n"
+    "  printf(\"write:%s\\n\", fd >= 0 ? \"allowed\" : \"denied\");\n"
+    "  int s = socket(AF_INET, SOCK_STREAM, 0);\n"
+    "  struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET;\n"
+    "  a.sin_port = htons((unsigned short)port); a.sin_addr.s_addr = htonl(0x7f000001);\n"
+    "  int c = s >= 0 ? connect(s, (struct sockaddr *)&a, sizeof a) : -1;\n"
+    "  printf(\"net:%s\\n\", c == 0 ? \"allowed\" : \"denied\");\n"
+    "  const char *t = getenv(\"TMPDIR\"); char own[700];\n"
+    "  snprintf(own, sizeof own, \"%s/ok\", t ? t : \"/tmp\");\n"
+    "  fd = open(own, O_WRONLY | O_CREAT | O_TRUNC, 0600);\n"
+    "  printf(\"tmp:%s\\n\", fd >= 0 && write(fd, \"x\", 1) == 1 ? \"ok\" : \"failed\");\n"
+    "  fflush(stdout);\n  return 0;\n}\n";
+
+static void test_sandbox_blocks_escapes(void) {
+    if (!sandbox_available()) {
+        printf("SKIP — %s\n", sandbox_unavailable_reason());
+        tests_skipped++;
+        return;
+    }
+    char dir[] = "/tmp/forge-escape-XXXXXX";
+    ASSERT_NOT_NULL(mkdtemp(dir));
+    char rdir[PATH_MAX];
+    ASSERT_NOT_NULL(realpath(dir, rdir));
+    char source[PATH_MAX + 32], worker[PATH_MAX + 32], secret[PATH_MAX + 32], outside[PATH_MAX + 32];
+    snprintf(source, sizeof(source), "%s/escape.c", rdir);
+    snprintf(worker, sizeof(worker), "%s/escape.forge-plugin", rdir);
+    snprintf(secret, sizeof(secret), "%s/secret.txt", rdir);
+    snprintf(outside, sizeof(outside), "%s/written-from-sandbox", rdir);
+    write_temp_file(source, ESCAPE_WORKER);
+    write_temp_file(secret, "not for workers\n");
+    char *args[] = {"plugin", "build", source, worker};
+    ASSERT_EQ_INT(plugin_cli(4, args), 0);
+
+    /* Something to connect to, so a refused connection means the sandbox. */
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(listener >= 0, "listening socket");
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(0x7f000001);
+    socklen_t alen = sizeof(addr);
+    CHECK(bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(listener, 1) == 0 &&
+              getsockname(listener, (struct sockaddr *)&addr, &alen) == 0,
+          "listen on 127.0.0.1");
+
+    int to_child[2], from_child[2];
+    CHECK(pipe(to_child) == 0 && pipe(from_child) == 0, "pipes");
+    pid_t pid = sandbox_spawn(worker, to_child[0], from_child[1]);
+    close(to_child[0]);
+    close(from_child[1]);
+    CHECK(pid > 0, "worker started in the sandbox");
+    char request[2 * PATH_MAX + 128];
+    int rl = snprintf(request, sizeof(request), "%s %s %d\n", secret, outside, ntohs(addr.sin_port));
+    CHECK(write(to_child[1], request, (size_t)rl) == rl, "request written");
+    close(to_child[1]);
+
+    char out[512] = "";
+    size_t got = 0;
+    struct pollfd pfd = {from_child[0], POLLIN, 0};
+    while (got < sizeof(out) - 1 && poll(&pfd, 1, 10000) > 0) {
+        ssize_t n = read(from_child[0], out + got, sizeof(out) - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out[got] = '\0';
+    close(from_child[0]);
+    int status = 0;
+    if (pid > 0) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        sandbox_release(pid);
+    }
+    CHECK(strstr(out, "read:denied") != NULL, "a file outside the sandbox cannot be read");
+    CHECK(strstr(out, "write:denied") != NULL, "a file outside the sandbox cannot be written");
+    CHECK(access(outside, F_OK) != 0, "and nothing was written there");
+    CHECK(strstr(out, "net:denied") != NULL, "the network is closed");
+    CHECK(strstr(out, "tmp:ok") != NULL, "the worker's own temp folder is writable");
+    if (!strstr(out, "tmp:ok")) printf("    worker said: [%s] status %d\n", out, status);
+
+    close(listener);
+    unlink(worker);
+    unlink(secret);
+    unlink(outside);
+    rmdir(rdir);
 }

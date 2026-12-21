@@ -74,9 +74,14 @@ void setup_read_profile(const char *path, SetupProfile *p) {
   FILE *f = fopen(path, "r");
   if (!f) return;
   char line[512];
+  size_t kept = 0;
+  p->keep[0] = '\0';
   while (fgets(line, sizeof(line), f)) {
     char *eq = strchr(line, '=');
     if (!eq || line[0] == '#' || line[0] == '[') continue;
+    char original[512];
+    snprintf(original, sizeof(original), "%s", line);
+    original[strcspn(original, "\r\n")] = '\0';
     *eq = '\0';
     char *key = line, *val = eq + 1;
     while (*key == ' ' || *key == '\t') key++;
@@ -102,6 +107,20 @@ void setup_read_profile(const char *path, SetupProfile *p) {
       snprintf(p->color, sizeof(p->color), "%s", val);
     else if (!strcmp(key, "port") && setup_parse_port(val))
       p->port = setup_parse_port(val);
+    else if (strcmp(key, "handle") && strcmp(key, "guild") && strcmp(key, "name") &&
+             strcmp(key, "color") && strcmp(key, "port")) {
+      /* Not ours to change: keep it (if it fits and is plain text). */
+      bool plain = true;
+      for (const unsigned char *c = (const unsigned char *)original; *c; c++)
+        if (*c < 0x20 && *c != '\t') plain = false;
+      size_t len = strlen(original);
+      if (plain && kept + len + 2 <= sizeof(p->keep)) {
+        memcpy(p->keep + kept, original, len);
+        kept += len;
+        p->keep[kept++] = '\n';
+        p->keep[kept] = '\0';
+      }
+    }
   }
   fclose(f);
 }
@@ -146,6 +165,7 @@ int setup_write_profile(const char *path, const SetupProfile *p) {
           "color  = \"%s\"   # your cursor colour in other people's editors\n"
           "port   = %d\n",
           p->handle, p->guild, p->color, p->port);
+  if (p->keep[0]) fputs(p->keep, f);
   bool ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
   ok = fclose(f) == 0 && ok;
   if (ok) (void)chmod(tmp, 0644);

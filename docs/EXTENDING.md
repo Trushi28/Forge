@@ -18,7 +18,7 @@ This guide is for people and for AI models writing extensions for Forge. Everyth
 | Bind a key to an existing command | `[keys]`, leader keys | in the editor | no |
 | Run a program when a file is saved, opened, closed, or on commit | `[hooks]` | `sh -c`, as you | no (you write it) |
 | Small text helpers, palette commands, a status segment or a simple panel | ForgeScript (`.fs`) | in-editor VM, no file or network access | no, but `run` needs `[scripts] allow_shell` |
-| Anything that needs real logic: parsing, counting, state | Worker plugin, any language | separate process in a Bubblewrap sandbox | yes: `[plugins] allow_workers` |
+| Anything that needs real logic: parsing, counting, state | Worker plugin, any language | separate process in a sandbox (Bubblewrap on Linux, Seatbelt on macOS) | yes: `[plugins] allow_workers` |
 | Calling editor internals directly | Native `.so` (C) | **inside the editor, full privileges** | yes: `[plugins] allow_legacy_native` |
 
 Use the first one that can do the job. ForgeScript is the easiest and safest. Workers can do anything a program can, but they can only touch the editor through the actions listed below, and they cannot read your files. Native plugins can crash the editor and do anything you can, so they are meant only for code you wrote or trust completely.
@@ -147,13 +147,14 @@ A worker is any executable that reads events on stdin and writes actions on stdo
 
 ### 4.1 The sandbox and the limits
 
-- It runs under Bubblewrap with no network. It can read its own executable, system runtime files and `/etc`. Its only writable path is a private, empty `/tmp`. **It cannot read your home or the project**, even though events carry file paths. The only way to see text is a `request` (needs `[plugins] allow_read = true`).
-- Limits: 30 s of CPU time in total, 512 MiB of memory, 32 open files, no core dumps.
+- It runs in a sandbox with no network: Bubblewrap on Linux, Seatbelt (`sandbox-exec`) on macOS. It can read its own executable and system runtime files (on Linux also `/etc`). Its only writable path is a private, empty temp folder: `/tmp` on Linux, `$TMPDIR` on macOS (`HOME` points there too). **It cannot read your home or the project**, even though events carry file paths. The only way to see text is a `request` (needs `[plugins] allow_read = true`).
+- On macOS a worker cannot start other processes, and a script worker's interpreter must be in `/usr/bin` or `/bin` (Apple's `/usr/bin/python3` forwards to the Xcode tools, which the sandbox does not open). Compiled workers work the same everywhere.
+- Limits: 30 s of CPU time in total, 512 MiB of memory (not enforced by macOS), 32 open files, no core dumps.
 - If a line from the worker is over 4 KiB, or isn't valid, the editor stops the worker.
 - Forge never waits for a worker. If the worker's stdin pipe is full, events are dropped.
 - Don't write to stderr: it lands on the editor's terminal. If you need a log, write it under `/tmp`.
 - A worker that crashes or is stopped is restarted after 1 s, then 2 s, then 4 s. If it fails again within a minute of the first restart, it stays off until the plugins are reloaded. Exiting with status 0 means "I'm done", and it is not restarted. When the editor closes stdin, exit 0.
-- `[plugins] allow_workers = true` is required. Without Bubblewrap (or user namespaces), workers don't run at all, and nothing runs unsandboxed.
+- `[plugins] allow_workers = true` is required. If the sandbox can't start (on Linux: no Bubblewrap or no user namespaces), workers don't run at all, and nothing runs unsandboxed.
 
 ### 4.2 Events (editor → worker)
 
@@ -371,4 +372,4 @@ for line in sys.stdin:
         send({"action": "set_status", "text": "lang: " + ev["value"]})
 ```
 
-Python needs to be visible inside the sandbox. System paths like `/usr/bin/python3` are, while a virtualenv in your home is not.
+Python needs to be visible inside the sandbox. On Linux, system paths like `/usr/bin/python3` are, while a virtualenv in your home is not. On macOS, use a compiled worker instead (see 4.1).

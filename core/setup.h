@@ -9,6 +9,9 @@ typedef struct {
   char guild[128];
   char color[16];
   int port;
+  /* Other `key = value` lines of an existing profile (announce_lan, for
+     example), written back unchanged after the four keys above. */
+  char keep[1024];
 } SetupProfile;
 
 /* forge --setup: interactive; returns the process exit code. */
